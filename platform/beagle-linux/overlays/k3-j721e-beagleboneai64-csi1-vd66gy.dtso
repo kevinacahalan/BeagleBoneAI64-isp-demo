@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * BeagleBone AI-64 (J721E) CSI1 overlay for the ST STEVAL-66GYMAI1
+ * (VD66GY color global-shutter RGB Bayer sensor) on PCB4188D carrier board.
+ *
+ * Wiring on BeagleBone AI-64 CSI1:
+ *   - I2C bus:   main_i2c1 (i2c@2010000), already enabled at 400 kHz in base DT
+ *   - XSHUTDOWN: main_gpio0 101 (CSI1_GPIO1), already muxed by
+ *                csi1_gpio_pins_default on &main_gpio0 (do NOT re-request!)
+ *   - CSI-2 RX:  ti_csi2rx1 -> cdns_csi2rx1 (csi1_port0) + dphy1
+ *
+ * CRITICAL: PCB4188D swaps MIPI CSI-2 P/N differential polarity relative to
+ * the RPi 22-pin connector pinout. Setting lane-polarities = <1 1 1> inverts
+ * clock + both data lanes at the VD66GY TX (OIF_CTRL); without this, STREAMON
+ * succeeds with 0 frames and 0 CSI errors.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#define GPIO_ACTIVE_LOW 1
+
+&{/chosen} {
+	overlays {
+		k3-j721e-beagleboneai64-csi1-vd66gy.kernel = __TIMESTAMP__;
+	};
+};
+
+&{/} {
+	clk_csi1_vd66gy_fixed: csi1-vd66gy-xclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <12000000>; /* onboard 12 MHz oscillator */
+	};
+
+	reg_csi1_vd66gy_1v8: regulator-csi1-vd66gy-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "csi1-vd66gy-vddio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+
+	reg_csi1_vd66gy_1v15: regulator-csi1-vd66gy-1v15 {
+		compatible = "regulator-fixed";
+		regulator-name = "csi1-vd66gy-vcore";
+		regulator-min-microvolt = <1150000>;
+		regulator-max-microvolt = <1150000>;
+		regulator-always-on;
+	};
+
+	reg_csi1_vd66gy_2v8: regulator-csi1-vd66gy-2v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "csi1-vd66gy-vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-always-on;
+	};
+};
+
+&main_i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	csi1_vd66gy: camera-sensor@10 {
+		compatible = "st,vd66gy";
+		reg = <0x10>;
+
+		clocks = <&clk_csi1_vd66gy_fixed>;
+
+		vcore-supply = <&reg_csi1_vd66gy_1v15>;
+		vddio-supply = <&reg_csi1_vd66gy_1v8>;
+		vana-supply  = <&reg_csi1_vd66gy_2v8>;
+
+		/* CSI1_GPIO1: vd56g3.c drives reset_gpio=0 (inactive) in power_on */
+		reset-gpios = <&main_gpio0 101 GPIO_ACTIVE_LOW>;
+
+		orientation = <2>;
+		rotation = <0>;
+
+		port {
+			csi1_vd66gy_ep: endpoint {
+				remote-endpoint = <&csi2rx1_in_sensor>;
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				link-frequencies = /bits/ 64 <402000000>;
+				/* Invert clk, data0, data1 for PCB4188D MIPI P/N swap */
+				lane-polarities = <1 1 1>;
+			};
+		};
+	};
+};
+
+&ti_csi2rx1 {
+	status = "okay";
+};
+
+&dphy1 {
+	status = "okay";
+};
+
+&csi1_port0 {
+	status = "okay";
+
+	csi2rx1_in_sensor: endpoint {
+		remote-endpoint = <&csi1_vd66gy_ep>;
+		bus-type = <4>; /* MIPI CSI-2 D-PHY */
+		clock-lanes = <0>;
+		data-lanes = <1 2>;
+	};
+};

@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * BeagleBone AI-64 (J721E) CSI0 overlay for the Raspberry Pi Camera v2
+ * (Sony IMX219, 2-lane MIPI CSI-2).
+ *
+ * Wiring on BeagleBone AI-64 CSI0:
+ *   - I2C bus:    main_i2c5 (i2c@2050000), already enabled at 400 kHz in base DT
+ *   - Enable/RST: main_gpio0 103 (W29, CSI0_GPIO1), already muxed by
+ *                 csi0_gpio_pins_default on &main_gpio0 (do NOT re-request!)
+ *   - CSI-2 RX:   ti_csi2rx0 -> cdns_csi2rx0 (csi0_port0) + dphy0
+ *
+ * The RPi Camera v2 carries its own 24 MHz oscillator and 2.8V/1.8V/1.2V LDOs;
+ * fixed-clock and always-on fixed regulators represent those onboard supplies.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#define GPIO_ACTIVE_HIGH 0
+
+&{/chosen} {
+	overlays {
+		k3-j721e-beagleboneai64-csi0-imx219.kernel = __TIMESTAMP__;
+	};
+};
+
+&{/} {
+	clk_csi0_imx219_fixed: csi0-imx219-xclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	reg_csi0_imx219_2v8: regulator-csi0-imx219-2v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "csi0-imx219-vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-always-on;
+	};
+
+	reg_csi0_imx219_1v8: regulator-csi0-imx219-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "csi0-imx219-vdig";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+
+	reg_csi0_imx219_1v2: regulator-csi0-imx219-1v2 {
+		compatible = "regulator-fixed";
+		regulator-name = "csi0-imx219-vddl";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+	};
+};
+
+&main_i2c5 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	csi0_imx219: camera-sensor@10 {
+		compatible = "sony,imx219";
+		reg = <0x10>;
+
+		clocks = <&clk_csi0_imx219_fixed>;
+		clock-names = "xclk";
+
+		VANA-supply = <&reg_csi0_imx219_2v8>;
+		VDIG-supply = <&reg_csi0_imx219_1v8>;
+		VDDL-supply = <&reg_csi0_imx219_1v2>;
+
+		/* W29 (CSI0_GPIO1): imx219.c drives reset_gpio=1 in power_on */
+		reset-gpios = <&main_gpio0 103 GPIO_ACTIVE_HIGH>;
+
+		orientation = <2>;
+		rotation = <0>;
+
+		port {
+			csi0_imx219_ep: endpoint {
+				remote-endpoint = <&csi2rx0_in_sensor>;
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				link-frequencies = /bits/ 64 <456000000>;
+			};
+		};
+	};
+};
+
+&ti_csi2rx0 {
+	status = "okay";
+};
+
+&dphy0 {
+	status = "okay";
+};
+
+&csi0_port0 {
+	status = "okay";
+
+	csi2rx0_in_sensor: endpoint {
+		remote-endpoint = <&csi0_imx219_ep>;
+		bus-type = <4>; /* MIPI CSI-2 D-PHY */
+		clock-lanes = <0>;
+		data-lanes = <1 2>;
+	};
+};

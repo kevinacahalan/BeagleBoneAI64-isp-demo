@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BeagleBone AI-64 Dual CSI Bench</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>BeagleBone AI-64 Dual CSI</h1>
+      <span class="host-meta" id="host-meta">Connecting…</span>
+    </div>
+
+    <div class="topbar-actions">
+      <div class="layout-switch" role="group" aria-label="Viewport layout">
+        <button type="button" class="seg-btn active" data-layout="dual">Side by side</button>
+        <button type="button" class="seg-btn" data-layout="csi0">Focus CSI0</button>
+        <button type="button" class="seg-btn" data-layout="csi1">Focus CSI1</button>
+      </div>
+      <button type="button" class="action-btn" id="snap-both-btn">Capture both PNGs</button>
+    </div>
+  </header>
+
+  <main class="workspace layout-dual" id="workspace">
+    <!-- CSI0: Sony IMX219 -->
+    <section class="cam-pane cam-csi0" id="pane-csi0" data-cam="csi0">
+      <div class="pane-head">
+        <div class="pane-title-wrap">
+          <span class="status-dot" id="dot-csi0" aria-hidden="true"></span>
+          <div>
+            <h2 id="title-csi0">CSI0 — Sony IMX219</h2>
+            <p class="pane-sub" id="sub-csi0">Raspberry Pi Camera v2, rolling shutter</p>
+          </div>
+        </div>
+        <div class="telemetry-strip">
+          <span class="metric"><b id="fps-csi0">--</b> fps</span>
+          <span class="metric" id="res-csi0">--</span>
+          <span class="metric" id="fmt-csi0">--</span>
+        </div>
+      </div>
+
+      <div class="viewport-stage" id="stage-csi0">
+        <img id="img-csi0" src="/stream/csi0" alt="CSI0 Sony IMX219 live camera feed" />
+        <div class="stage-overlay-bar">
+          <span class="stage-chip" id="chip-csi0">Starting stream…</span>
+          <div class="stage-btns">
+            <button type="button" class="ghost-btn" data-snap="csi0">Save PNG</button>
+            <button type="button" class="ghost-btn" data-fullscreen="stage-csi0">Fullscreen</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats-bar">
+        <span>Luma <b id="luma-csi0">--</b></span>
+        <span>Clip <b id="clip-csi0">--</b></span>
+        <span>WB R/B <b id="wb-csi0">--</b></span>
+        <span>ISP <b id="isp-csi0">--</b></span>
+        <span>Exp <b id="expread-csi0">--</b></span>
+        <span>Gain <b id="gainread-csi0">--</b></span>
+      </div>
+
+      <details class="controls-drawer" open>
+        <summary>Exposure, white balance &amp; geometry</summary>
+        <div class="controls-grid">
+          <div class="ctrl-row">
+            <label class="toggle">
+              <input type="checkbox" id="ae-csi0" checked />
+              <span>Software auto exposure</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="awb-csi0" checked />
+              <span>Auto white balance</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="fliph-csi0" />
+              <span>Flip H</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="flipv-csi0" />
+              <span>Flip V</span>
+            </label>
+            <button type="button" class="reset-btn" data-reset="csi0">Reset</button>
+          </div>
+
+          <div class="sliders-grid">
+            <label class="slider-ctrl" id="wrap-aetarget-csi0">
+              <span class="slider-head"><span>Target brightness</span><output id="val-aetarget-csi0">0.24</output></span>
+              <input type="range" id="aetarget-csi0" min="0.08" max="0.50" step="0.02" value="0.24" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-exp-csi0">
+              <span class="slider-head"><span>Manual exposure (lines)</span><output id="val-exp-csi0">1600</output></span>
+              <input type="range" id="exp-csi0" min="4" max="5700" step="10" value="1600" disabled />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-gain-csi0">
+              <span class="slider-head"><span>Analogue gain</span><output id="val-gain-csi0">160</output></span>
+              <input type="range" id="gain-csi0" min="0" max="232" step="1" value="160" disabled />
+            </label>
+
+            <label class="slider-ctrl">
+              <span class="slider-head"><span>Gamma</span><output id="val-gamma-csi0">2.20</output></span>
+              <input type="range" id="gamma-csi0" min="1.0" max="3.0" step="0.05" value="2.20" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-rgain-csi0">
+              <span class="slider-head"><span>Red gain</span><output id="val-rgain-csi0">1.00</output></span>
+              <input type="range" id="rgain-csi0" min="0.50" max="2.80" step="0.02" value="1.00" disabled />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-bgain-csi0">
+              <span class="slider-head"><span>Blue gain</span><output id="val-bgain-csi0">1.00</output></span>
+              <input type="range" id="bgain-csi0" min="0.50" max="3.00" step="0.02" value="1.00" disabled />
+            </label>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- CSI1: ST VD66GY -->
+    <section class="cam-pane cam-csi1" id="pane-csi1" data-cam="csi1">
+      <div class="pane-head">
+        <div class="pane-title-wrap">
+          <span class="status-dot" id="dot-csi1" aria-hidden="true"></span>
+          <div>
+            <h2 id="title-csi1">CSI1 — ST VD66GY</h2>
+            <p class="pane-sub" id="sub-csi1">STEVAL-66GYMAI1 on PCB4188D, global shutter</p>
+          </div>
+        </div>
+        <div class="telemetry-strip">
+          <span class="metric"><b id="fps-csi1">--</b> fps</span>
+          <span class="metric" id="res-csi1">--</span>
+          <span class="metric" id="fmt-csi1">--</span>
+        </div>
+      </div>
+
+      <div class="viewport-stage" id="stage-csi1">
+        <img id="img-csi1" src="/stream/csi1" alt="CSI1 ST VD66GY live camera feed" />
+        <div class="stage-overlay-bar">
+          <span class="stage-chip" id="chip-csi1">Starting stream…</span>
+          <div class="stage-btns">
+            <button type="button" class="ghost-btn" data-snap="csi1">Save PNG</button>
+            <button type="button" class="ghost-btn" data-fullscreen="stage-csi1">Fullscreen</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats-bar">
+        <span>Luma <b id="luma-csi1">--</b></span>
+        <span>Clip <b id="clip-csi1">--</b></span>
+        <span>WB R/B <b id="wb-csi1">--</b></span>
+        <span>ISP <b id="isp-csi1">--</b></span>
+        <span>Exp <b id="expread-csi1">--</b></span>
+        <span>Gain <b id="gainread-csi1">--</b></span>
+      </div>
+
+      <details class="controls-drawer" open>
+        <summary>Exposure, white balance &amp; geometry</summary>
+        <div class="controls-grid">
+          <div class="ctrl-row">
+            <label class="toggle">
+              <input type="checkbox" id="ae-csi1" checked />
+              <span>Hardware auto exposure</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="awb-csi1" checked />
+              <span>Auto white balance</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="fliph-csi1" />
+              <span>Flip H</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="flipv-csi1" />
+              <span>Flip V</span>
+            </label>
+            <button type="button" class="reset-btn" data-reset="csi1">Reset</button>
+          </div>
+
+          <div class="sliders-grid">
+            <label class="slider-ctrl" id="wrap-evbias-csi1">
+              <span class="slider-head"><span>Hardware AE bias (EV)</span><output id="val-evbias-csi1">0.0 EV</output></span>
+              <input type="range" id="evbias-csi1" min="0" max="16" step="1" value="8" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-exp-csi1">
+              <span class="slider-head"><span>Manual exposure (lines)</span><output id="val-exp-csi1">1420</output></span>
+              <input type="range" id="exp-csi1" min="5" max="2093" step="5" value="1420" disabled />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-gain-csi1">
+              <span class="slider-head"><span>Analogue gain</span><output id="val-gain-csi1">0</output></span>
+              <input type="range" id="gain-csi1" min="0" max="28" step="1" value="0" disabled />
+            </label>
+
+            <label class="slider-ctrl">
+              <span class="slider-head"><span>Gamma</span><output id="val-gamma-csi1">2.20</output></span>
+              <input type="range" id="gamma-csi1" min="1.0" max="3.0" step="0.05" value="2.20" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-rgain-csi1">
+              <span class="slider-head"><span>Red gain</span><output id="val-rgain-csi1">1.00</output></span>
+              <input type="range" id="rgain-csi1" min="0.50" max="2.80" step="0.02" value="1.00" disabled />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-bgain-csi1">
+              <span class="slider-head"><span>Blue gain</span><output id="val-bgain-csi1">1.00</output></span>
+              <input type="range" id="bgain-csi1" min="0.50" max="3.00" step="0.02" value="1.00" disabled />
+            </label>
+          </div>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

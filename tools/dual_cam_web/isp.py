@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Fast NEON/OpenCV Bayer ISP, smoothed AWB, and IMX219 software AE."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Tuple
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class IspSettings:
+    awb: bool = True
+    r_gain: float = 1.0
+    b_gain: float = 1.0
+    gamma: float = 2.2
+    flip_h: bool = False
+    flip_v: bool = False
+    jpeg_quality: int = 82
+
+
+@dataclass
+class FrameStats:
+    mean_luma: float = 0.0
+    p99_luma: float = 0.0
+    clip_pct: float = 0.0
+    r_gain: float = 1.0
+    g_gain: float = 1.0
+    b_gain: float = 1.0
+
+
+class BayerIsp:
+    """Fast lookup-table Bayer ISP supporting 10-bit RGGB (IMX219) and 8-bit GRBG (VD66GY)."""
+
+    def __init__(self, bayer: str, bits: int, black_level: int = 0):
+        assert bayer in ("RGGB", "GRBG"), f"Unsupported bayer pattern: {bayer}"
+        assert bits in (8, 10), f"Unsupported bit depth: {bits}"
+        self.bayer = bayer
+        self.bits = bits
+        self.black_level = black_level
+        self.max_val = (1 << bits) - 1
+        self.awb_r = 1.0
+        self.awb_b = 1.0
+        self._awb_initialized = False
+
+    def _build_luts(self, r_gain: float, b_gain: float, gamma: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        n = 1 << self.bits
+        x = np.arange(n, dtype=np.float32)
+        denom = float(self.max_val - self.black_level)
+        lin = np.clip((x - self.black_level) / denom, 0.0, 1.0)
+        inv_g = 1.0 / max(gamma, 0.5)
+
+        lut_b = (np.power(np.clip(lin * b_gain, 0.0, 1.0), inv_g) * 255.0 + 0.5).astype(np.uint8)
+        lut_g = (np.power(lin, inv_g) * 255.0 + 0.5).astype(np.uint8)
+        lut_r = (np.power(np.clip(lin * r_gain, 0.0, 1.0), inv_g) * 255.0 + 0.5).astype(np.uint8)
+        return lut_b, lut_g, lut_r
+
+    def _update_awb(self, r_mean: float, g_mean: float, b_mean: float, settings: IspSettings) -> Tuple[float, float]:
+        if not settings.awb:
+            return settings.r_gain, settings.b_gain
+
+        eps = 1e-3
+        # Gray-world AWB anchored to green, clamped for stability
+        target_r = float(np.clip(g_mean / max(r_mean, eps), 0.55, 2.8))
+        target_b = float(np.clip(g_mean / max(b_mean, eps), 0.55, 3.0))
+
+        if not self._awb_initialized:
+            self.awb_r = target_r
+            self.awb_b = target_b
+            self._awb_initialized = True
+        else:
+            alpha = 0.12
+            self.awb_r = (1.0 - alpha) * self.awb_r + alpha * target_r
+            self.awb_b = (1.0 - alpha) * self.awb_b + alpha * target_b
+        return self.awb_r, self.awb_b
+
+    def _apply_flips(self, img: np.ndarray, settings: IspSettings) -> np.ndarray:
+        if settings.flip_h and settings.flip_v:
+            return cv2.flip(img, -1)
+        if settings.flip_h:
+            return cv2.flip(img, 1)
+        if settings.flip_v:
+            return cv2.flip(img, 0)
+        return img
+
+    def process_preview(self, raw_bytes: bytes, width: int, height: int, settings: IspSettings) -> Tuple[np.ndarray, FrameStats]:
+        """Fast preview demosaic + AWB + sRGB gamma returning BGR uint8 + stats."""
+        denom = float(self.max_val - self.black_level)
+        if self.bits == 10:
+            raw = np.frombuffer(raw_bytes, dtype=np.uint16, count=width * height).reshape((height, width))
+            # Exact 2x2 Bayer bin -> half-res RGB with full 10-bit linear precision before LUT
+            if self.bayer == "RGGB":
+                r = raw[0::2, 0::2]
+                g = (raw[0::2, 1::2] + raw[1::2, 0::2]) >> 1
+                b = raw[1::2, 1::2]
+            else:  # GRBG
+                g = (raw[0::2, 0::2] + raw[1::2, 1::2]) >> 1
+                r = raw[0::2, 1::2]
+                b = raw[1::2, 0::2]
+
+            # Subsample 8x8 for super-fast stats & AWB
+            rs = r[::4, ::4]
+            gs = g[::4, ::4]
+            bs = b[::4, ::4]
+            r_mean = max(float(rs.mean()) - self.black_level, 0.5) / denom
+            g_mean = max(float(gs.mean()) - self.black_level, 0.5) / denom
+            b_mean = max(float(bs.mean()) - self.black_level, 0.5) / denom
+            p99 = max(float(np.percentile(gs, 99)) - self.black_level, 0.0) / denom
+            clip_pct = float((gs >= self.max_val - 4).mean() * 100.0)
+
+            r_gain, b_gain = self._update_awb(r_mean, g_mean, b_mean, settings)
+            lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
+
+            bgr = np.empty((height // 2, width // 2, 3), dtype=np.uint8)
+            bgr[:, :, 0] = lut_b[np.minimum(b, 1023)]
+            bgr[:, :, 1] = lut_g[np.minimum(g, 1023)]
+            bgr[:, :, 2] = lut_r[np.minimum(r, 1023)]
+        else:
+            raw = np.frombuffer(raw_bytes, dtype=np.uint8, count=width * height).reshape((height, width))
+            if self.bayer == "GRBG":
+                # OpenCV GRBG = COLOR_BAYER_GB2BGR
+                cv_code = cv2.COLOR_BAYER_GB2BGR
+                gs = raw[0::8, 0::8]
+                rs = raw[0::8, 1::8]
+                bs = raw[1::8, 0::8]
+            else:  # RGGB -> OpenCV COLOR_BAYER_BG2BGR
+                cv_code = cv2.COLOR_BAYER_BG2BGR
+                rs = raw[0::8, 0::8]
+                gs = raw[0::8, 1::8]
+                bs = raw[1::8, 1::8]
+
+            r_mean = max(float(rs.mean()) - self.black_level, 0.5) / denom
+            g_mean = max(float(gs.mean()) - self.black_level, 0.5) / denom
+            b_mean = max(float(bs.mean()) - self.black_level, 0.5) / denom
+            p99 = max(float(np.percentile(gs, 99)) - self.black_level, 0.0) / denom
+            clip_pct = float((gs >= 252).mean() * 100.0)
+
+            r_gain, b_gain = self._update_awb(r_mean, g_mean, b_mean, settings)
+            lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
+
+            bgr_full = cv2.cvtColor(raw, cv_code)
+            # Scale down to crisp preview size (~640px wide) before LUT
+            scale = min(1.0, 680.0 / float(width))
+            if scale < 0.99:
+                out_w = int(width * scale) & ~1
+                out_h = int(height * scale) & ~1
+                bgr_small = cv2.resize(bgr_full, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                bgr_small = bgr_full
+
+            # Apply 3-channel LUT in one C++ call
+            lut3 = np.dstack([lut_b, lut_g, lut_r])  # shape (1, 256, 3)
+            bgr = cv2.LUT(bgr_small, lut3)
+
+        bgr = self._apply_flips(bgr, settings)
+        stats = FrameStats(
+            mean_luma=round(0.299 * r_mean + 0.587 * g_mean + 0.114 * b_mean, 4),
+            p99_luma=round(p99, 4),
+            clip_pct=round(clip_pct, 2),
+            r_gain=round(r_gain, 3),
+            g_gain=1.0,
+            b_gain=round(b_gain, 3),
+        )
+        return bgr, stats
+
+    def process_full_snapshot(self, raw_bytes: bytes, width: int, height: int, settings: IspSettings) -> np.ndarray:
+        """Full-resolution debayer + AWB + sRGB gamma for lossless PNG snapshots."""
+        r_gain = self.awb_r if settings.awb else settings.r_gain
+        b_gain = self.awb_b if settings.awb else settings.b_gain
+        lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
+
+        if self.bits == 10:
+            raw = np.frombuffer(raw_bytes, dtype=np.uint16, count=width * height).reshape((height, width))
+            cv_code = cv2.COLOR_BAYER_BG2BGR if self.bayer == "RGGB" else cv2.COLOR_BAYER_GB2BGR
+            bgr16 = cv2.cvtColor(raw, cv_code)
+            bgr16 = np.minimum(bgr16, 1023)
+            bgr = np.empty((height, width, 3), dtype=np.uint8)
+            bgr[:, :, 0] = lut_b[bgr16[:, :, 0]]
+            bgr[:, :, 1] = lut_g[bgr16[:, :, 1]]
+            bgr[:, :, 2] = lut_r[bgr16[:, :, 2]]
+        else:
+            raw = np.frombuffer(raw_bytes, dtype=np.uint8, count=width * height).reshape((height, width))
+            cv_code = cv2.COLOR_BAYER_GB2BGR if self.bayer == "GRBG" else cv2.COLOR_BAYER_BG2BGR
+            bgr_full = cv2.cvtColor(raw, cv_code)
+            lut3 = np.dstack([lut_b, lut_g, lut_r])
+            bgr = cv2.LUT(bgr_full, lut3)
+
+        return self._apply_flips(bgr, settings)
+
+
+class Imx219SoftwareAE:
+    """Damped software auto-exposure controller for Sony IMX219 (manual-only sensor).
+
+    Splits total exposure value (exposure_lines * analog_gain) across:
+      1) exposure 4..1700 lines at vblank=475 (~30 FPS) and gain=1x
+      2) analog gain up to 4x (reg=192) while keeping 30 FPS
+      3) extended vblank up to 4500 lines (exposure up to 5700 lines) for dim scenes
+      4) analog gain up to 8.5x (reg=226) as final boost
+    """
+
+    def __init__(self, target_luma: float = 0.24):
+        self.target_luma = target_luma
+        self.ev: float = 2400.0  # exposure_lines * analog_gain_x * digital_gain_x
+        self.cooldown: int = 0
+        self.last_exposure: int = 1200
+        self.last_vblank: int = 475
+        self.last_again: int = 128
+        self.last_dgain: int = 256
+
+    @staticmethod
+    def gain_to_reg(gain_x: float) -> int:
+        # IMX219 analog gain: gain = 256 / (256 - reg), reg in [0, 232]
+        gain_x = max(1.0, min(gain_x, 10.67))
+        return int(round(256.0 - 256.0 / gain_x))
+
+    @staticmethod
+    def reg_to_gain(reg: int) -> float:
+        reg = max(0, min(reg, 232))
+        return 256.0 / (256.0 - reg)
+
+    def sync_from_manual(self, exposure: int, vblank: int, again: int, dgain: int = 256) -> None:
+        self.last_exposure = exposure
+        self.last_vblank = vblank
+        self.last_again = again
+        self.last_dgain = dgain
+        self.ev = max(10.0, exposure * self.reg_to_gain(again) * (dgain / 256.0))
+
+    def step(self, mean_luma: float, p99_luma: float) -> Tuple[bool, int, int, int, int]:
+        """Return (should_update, exposure, vblank, analogue_gain_reg, digital_gain_reg)."""
+        if self.cooldown > 0:
+            self.cooldown -= 1
+            return False, self.last_exposure, self.last_vblank, self.last_again, self.last_dgain
+
+        # Avoid blowing out highlights on bright white ceilings
+        eff_luma = max(mean_luma, 0.003)
+        ratio = self.target_luma / eff_luma
+        if p99_luma > 0.95 and ratio > 1.0:
+            ratio = min(ratio, 0.90)
+
+        # Deadband: +/- 8% around target prevents hunting
+        if 0.92 <= ratio <= 1.08:
+            return False, self.last_exposure, self.last_vblank, self.last_again, self.last_dgain
+
+        # Damped multiplicative update
+        step_factor = float(np.clip(ratio ** 0.55, 0.55, 1.85))
+        self.ev = float(np.clip(self.ev * step_factor, 10.0, 5700.0 * 9.0 * 2.5))
+
+        # Partition EV into (exposure, vblank, analog_gain, digital_gain)
+        dgain = 256
+        if self.ev <= 1700.0:
+            exp = max(4, int(round(self.ev)))
+            vblank = 475
+            again = 0
+        elif self.ev <= 1700.0 * 4.0:
+            exp = 1700
+            vblank = 475
+            again = self.gain_to_reg(self.ev / 1700.0)
+        elif self.ev <= 5700.0 * 4.0:
+            exp = min(5700, int(round(self.ev / 4.0)))
+            vblank = max(475, exp - 1228)
+            again = self.gain_to_reg(4.0)
+        elif self.ev <= 5700.0 * 9.0:
+            exp = 5700
+            vblank = 4500
+            again = self.gain_to_reg(self.ev / 5700.0)
+        else:
+            exp = 5700
+            vblank = 4500
+            again = self.gain_to_reg(9.0)
+            dgain = int(np.clip(round(256.0 * (self.ev / (5700.0 * 9.0))), 256, 640))
+
+        changed = (
+            abs(exp - self.last_exposure) >= 2
+            or abs(vblank - self.last_vblank) >= 16
+            or abs(again - self.last_again) >= 2
+            or abs(dgain - self.last_dgain) >= 8
+        )
+        if changed:
+            self.last_exposure = exp
+            self.last_vblank = vblank
+            self.last_again = again
+            self.last_dgain = dgain
+            self.cooldown = 3  # wait 3 frames for sensor register shadow latch
+        return changed, exp, vblank, again, dgain
