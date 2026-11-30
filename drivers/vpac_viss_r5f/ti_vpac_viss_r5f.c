@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Option 2: Linux V4L2 M2M Frontend for Bare-Metal Cortex-R5F (mcu2_0)
+ * VPAC0/VISS0 Hardware ISP Firmware (j7-main-r5f0_0-fw).
+ *
+ * Exposes the exact same V4L2 M2M API (/dev/videoN, RG10/GRBG -> YUYV/UYVY,
+ * WB/gain/black-level/gamma/CCM controls) as Option 1 (ti_vpac_viss.ko),
+ * while running VPAC0/VISS0 + VPAC_TC1 UTC1 ch 0..1 on mcu2_0 so it works on
+ * STOCK UNMODIFIED sysfw.itb.
+ */
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/io.h>
+#include <linux/platform_device.h>
+#include <linux/dma-mapping.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
+#include <linux/slab.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-v4l2.h>
+#include <media/videobuf2-dma-contig.h>
+
+#include "../vpac_viss/vpac_r5f_ipc.h"
+
+#define DRV_NAME "ti-vpac-viss-r5f"
+
+#define MIN_W 64
+#define MAX_W 4096
+#define MIN_H 16
+#define MAX_H 2464
+#define DEF_W 1640
+#define DEF_H 1232
+
+struct vpac_r5f_dev {
+	struct platform_device *pdev;
+	void __iomem *shm_io;
+
+	struct v4l2_device v4l2_dev;
+	struct video_device vfd;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct mutex lock;
+	struct mutex rpc_lock;
+	struct workqueue_struct *wq;
+	struct work_struct job_work;
+
+	u32 seq;
+	u32 utc_in_ch, utc_out_ch, cq_in_ring, cq_out_ring;
+
+	/* Runtime stats */
+	u64 frames_ok;
+	u64 frames_err;
+	u64 last_hw_us;
+	u64 total_hw_us;
+	u64 last_rpc_us;
+	u64 total_rpc_us;
+};
+
+struct vpac_r5f_ctx {
+	struct v4l2_fh fh;
+	struct vpac_r5f_dev *dev;
+	struct v4l2_ctrl_handler ctrl_hdl;
+
+	u32 width;
+	u32 height;
+	u32 in_fourcc;
+	u32 out_fourcc;
+	u32 in_bytesperline;
+	u32 in_sizeimage;
+	u32 out_bytesperline;
+	u32 out_sizeimage;
+
+	u16 r_gain_milli;
+	u16 b_gain_milli;
+	u16 global_gain_milli;
+	u16 black_level;
+	u8  gamma_enable;
+	u8  use_ccm;
+};
+
+static struct vpac_r5f_dev *g_r5f_dev;
+
+/* ---------------- Shared-Memory RPC to mcu2_0 R5F ---------------- */
+
+static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
+			u64 src_pa, u64 dst_pa,
+			const struct vpac_viss_params *p,
+			u32 *out_hw_us, u32 *out_status,
+			u32 *out_r0, u32 *out_r1)
+{
+	struct vpac_r5f_shm __iomem *shm = (struct vpac_r5f_shm __iomem *)dev->shm_io;
+	u32 seq;
+	int i;
+
+	if (p)
+		memcpy_toio(&shm->params, p, sizeof(*p));
+	writeq(src_pa, &shm->src_pa);
+	writeq(dst_pa, &shm->dst_pa);
+	writel(cmd, &shm->cmd);
+	wmb();
+
+	seq = ++dev->seq;
+	writel(seq, &shm->cmd_seq);
+	wmb();
+
+	for (i = 0; i < 1000; i++) {
+		if (readl(&shm->ack_seq) == seq) {
+			rmb();
+			if (out_hw_us)  *out_hw_us  = readl(&shm->hw_us);
+			if (out_status) *out_status = readl(&shm->status);
+			if (out_r0)     *out_r0     = readl(&shm->resp_in);
+			if (out_r1)     *out_r1     = readl(&shm->resp_out);
+			return 0;
+		}
+		usleep_range(80, 150);
+	}
+	return -ETIMEDOUT;
+}
+
+static void vpac_r5f_job_work(struct work_struct *work)
+{
+	struct vpac_r5f_dev *dev = container_of(work, struct vpac_r5f_dev, job_work);
+	struct vpac_r5f_ctx *ctx = v4l2_m2m_get_curr_priv(dev->m2m_dev);
+	struct vb2_v4l2_buffer *src_vb, *dst_vb;
+	struct vpac_viss_params p;
+	dma_addr_t src_pa, dst_pa;
+	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
+	u32 hw_us = 0, st = 0, r0 = 0, r1 = 0;
+	ktime_t t0, t1;
+	int ret;
+
+	if (!ctx)
+		return;
+
+	src_vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	dst_vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	if (!src_vb || !dst_vb) {
+		if (src_vb) v4l2_m2m_buf_done(src_vb, VB2_BUF_STATE_ERROR);
+		if (dst_vb) v4l2_m2m_buf_done(dst_vb, VB2_BUF_STATE_ERROR);
+		v4l2_m2m_job_finish(dev->m2m_dev, ctx->fh.m2m_ctx);
+		return;
+	}
+
+	src_pa = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 0);
+	dst_pa = vb2_dma_contig_plane_dma_addr(&dst_vb->vb2_buf, 0);
+
+	vpac_viss_params_default_imx219(&p, ctx->width, ctx->height);
+	p.in_stride = ctx->in_bytesperline;
+	p.out_stride = ctx->out_bytesperline;
+	p.in_bayer = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ?
+		     VPAC_BAYER_GRBG : VPAC_BAYER_RGGB;
+	p.in_bits = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ? 8 : 10;
+	p.out_fmt = (ctx->out_fourcc == V4L2_PIX_FMT_UYVY) ?
+		    VPAC_OUT_FMT_UYVY : VPAC_OUT_FMT_YUYV;
+	p.r_gain_milli = ctx->r_gain_milli;
+	p.g_gain_milli = 1000;
+	p.b_gain_milli = ctx->b_gain_milli;
+	p.global_gain_milli = ctx->global_gain_milli;
+	p.black_level = ctx->black_level;
+	p.gamma_enable = ctx->gamma_enable;
+	p.use_ccm = ctx->use_ccm;
+
+	mutex_lock(&dev->rpc_lock);
+	t0 = ktime_get();
+	ret = r5f_send_cmd(dev, VPAC_R5F_CMD_FRAME, (u64)src_pa, (u64)dst_pa,
+			   &p, &hw_us, &st, &r0, &r1);
+	t1 = ktime_get();
+
+	if (ret == 0 && st == 0) {
+		u64 rpc_us = (u64)ktime_to_us(ktime_sub(t1, t0));
+
+		dev->last_hw_us = hw_us;
+		dev->total_hw_us += hw_us;
+		dev->last_rpc_us = rpc_us;
+		dev->total_rpc_us += rpc_us;
+		dev->frames_ok++;
+		state = VB2_BUF_STATE_DONE;
+	} else {
+		dev->frames_err++;
+		dev_err_ratelimited(&dev->pdev->dev,
+				    "R5F frame failed: ret=%d status=%u resp=[0x%x,0x%x]\n",
+				    ret, st, r0, r1);
+	}
+	mutex_unlock(&dev->rpc_lock);
+
+	dst_vb->vb2_buf.timestamp = src_vb->vb2_buf.timestamp;
+	dst_vb->timecode = src_vb->timecode;
+	dst_vb->flags = src_vb->flags;
+	vb2_set_plane_payload(&dst_vb->vb2_buf, 0, ctx->out_sizeimage);
+
+	v4l2_m2m_buf_done(src_vb, state);
+	v4l2_m2m_buf_done(dst_vb, state);
+	v4l2_m2m_job_finish(dev->m2m_dev, ctx->fh.m2m_ctx);
+}
+
+static void vpac_r5f_device_run(void *priv)
+{
+	struct vpac_r5f_ctx *ctx = priv;
+
+	queue_work(ctx->dev->wq, &ctx->dev->job_work);
+}
+
+static const struct v4l2_m2m_ops vpac_r5f_m2m_ops = {
+	.device_run = vpac_r5f_device_run,
+};
+
+/* ---------------- V4L2 Controls ---------------- */
+
+static int vpac_r5f_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vpac_r5f_ctx *ctx =
+		container_of(ctrl->handler, struct vpac_r5f_ctx, ctrl_hdl);
+
+	switch (ctrl->id) {
+	case V4L2_CID_RED_BALANCE:  ctx->r_gain_milli = ctrl->val; break;
+	case V4L2_CID_BLUE_BALANCE: ctx->b_gain_milli = ctrl->val; break;
+	case V4L2_CID_GAIN:         ctx->global_gain_milli = ctrl->val; break;
+	case V4L2_CID_BRIGHTNESS:   ctx->black_level = ctrl->val; break;
+	case V4L2_CID_GAMMA:        ctx->gamma_enable = ctrl->val ? 1 : 0; break;
+	case V4L2_CID_SATURATION:   ctx->use_ccm = ctrl->val ? 1 : 0; break;
+	default: return -EINVAL;
+	}
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops vpac_r5f_ctrl_ops = {
+	.s_ctrl = vpac_r5f_s_ctrl,
+};
+
+/* ---------------- VB2 Queue Ops ---------------- */
+
+static int vpac_vb2_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
+				unsigned int *nplanes, unsigned int sizes[],
+				struct device *alloc_devs[])
+{
+	struct vpac_r5f_ctx *ctx = vb2_get_drv_priv(vq);
+	unsigned int size = V4L2_TYPE_IS_OUTPUT(vq->type) ?
+			    ctx->in_sizeimage : ctx->out_sizeimage;
+
+	if (*nplanes)
+		return sizes[0] < size ? -EINVAL : 0;
+	*nplanes = 1;
+	sizes[0] = size;
+	return 0;
+}
+
+static int vpac_vb2_buf_prepare(struct vb2_buffer *vb)
+{
+	struct vpac_r5f_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	unsigned int size = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
+			    ctx->in_sizeimage : ctx->out_sizeimage;
+
+	if (vb2_plane_size(vb, 0) < size)
+		return -EINVAL;
+	vb2_set_plane_payload(vb, 0, size);
+	return 0;
+}
+
+static void vpac_vb2_buf_queue(struct vb2_buffer *vb)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	struct vpac_r5f_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
+}
+
+static void vpac_vb2_stop_streaming(struct vb2_queue *q)
+{
+	struct vpac_r5f_ctx *ctx = vb2_get_drv_priv(q);
+	struct vb2_v4l2_buffer *vbuf;
+
+	for (;;) {
+		if (V4L2_TYPE_IS_OUTPUT(q->type))
+			vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+		else
+			vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		if (!vbuf)
+			break;
+		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+	}
+}
+
+static const struct vb2_ops vpac_vb2_ops = {
+	.queue_setup    = vpac_vb2_queue_setup,
+	.buf_prepare    = vpac_vb2_buf_prepare,
+	.buf_queue      = vpac_vb2_buf_queue,
+	.stop_streaming = vpac_vb2_stop_streaming,
+};
+
+static int vpac_queue_init(void *priv, struct vb2_queue *src_vq,
+			   struct vb2_queue *dst_vq)
+{
+	struct vpac_r5f_ctx *ctx = priv;
+	int ret;
+
+	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+	src_vq->drv_priv = ctx;
+	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src_vq->ops = &vpac_vb2_ops;
+	src_vq->mem_ops = &vb2_dma_contig_memops;
+	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	src_vq->lock = &ctx->dev->lock;
+	src_vq->dev = &ctx->dev->pdev->dev;
+	ret = vb2_queue_init(src_vq);
+	if (ret)
+		return ret;
+
+	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+	dst_vq->drv_priv = ctx;
+	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	dst_vq->ops = &vpac_vb2_ops;
+	dst_vq->mem_ops = &vb2_dma_contig_memops;
+	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst_vq->lock = &ctx->dev->lock;
+	dst_vq->dev = &ctx->dev->pdev->dev;
+	return vb2_queue_init(dst_vq);
+}
+
+/* ---------------- V4L2 IOCTLs ---------------- */
+
+static void vpac_update_sizes(struct vpac_r5f_ctx *ctx)
+{
+	u32 in_bpp = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ? 1 : 2;
+
+	ctx->in_bytesperline  = ctx->width * in_bpp;
+	ctx->in_sizeimage     = ctx->in_bytesperline * ctx->height;
+	ctx->out_bytesperline = ctx->width * 2;
+	ctx->out_sizeimage    = ctx->out_bytesperline * ctx->height;
+}
+
+static int vpac_querycap(struct file *file, void *priv,
+			 struct v4l2_capability *cap)
+{
+	strscpy(cap->driver, DRV_NAME, sizeof(cap->driver));
+	strscpy(cap->card, "TI VPAC0 VISS0 ISP (R5F mcu2_0)", sizeof(cap->card));
+	strscpy(cap->bus_info, "platform:" DRV_NAME, sizeof(cap->bus_info));
+	return 0;
+}
+
+static int vpac_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	if (f->index == 0) { f->pixelformat = V4L2_PIX_FMT_SRGGB10; return 0; }
+	if (f->index == 1) { f->pixelformat = V4L2_PIX_FMT_SGRBG8;  return 0; }
+	return -EINVAL;
+}
+
+static int vpac_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	if (f->index == 0) { f->pixelformat = V4L2_PIX_FMT_YUYV; return 0; }
+	if (f->index == 1) { f->pixelformat = V4L2_PIX_FMT_UYVY; return 0; }
+	return -EINVAL;
+}
+
+static int vpac_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct vpac_r5f_ctx *ctx;
+	bool is_out = V4L2_TYPE_IS_OUTPUT(f->type);
+
+	if (!fh)
+		return -EINVAL;
+	ctx = container_of(fh, struct vpac_r5f_ctx, fh);
+	f->fmt.pix.width        = ctx->width;
+	f->fmt.pix.height       = ctx->height;
+	f->fmt.pix.pixelformat  = is_out ? ctx->in_fourcc : ctx->out_fourcc;
+	f->fmt.pix.field        = V4L2_FIELD_NONE;
+	f->fmt.pix.bytesperline = is_out ? ctx->in_bytesperline : ctx->out_bytesperline;
+	f->fmt.pix.sizeimage    = is_out ? ctx->in_sizeimage : ctx->out_sizeimage;
+	f->fmt.pix.colorspace   = is_out ? V4L2_COLORSPACE_RAW : V4L2_COLORSPACE_SRGB;
+	return 0;
+}
+
+static int vpac_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	bool is_out = V4L2_TYPE_IS_OUTPUT(f->type);
+	u32 w = clamp_t(u32, f->fmt.pix.width, MIN_W, MAX_W) & ~3U;
+	u32 h = clamp_t(u32, f->fmt.pix.height, MIN_H, MAX_H) & ~3U;
+	u32 fourcc = f->fmt.pix.pixelformat;
+	u32 bpp;
+
+	if (is_out) {
+		if (fourcc != V4L2_PIX_FMT_SRGGB10 && fourcc != V4L2_PIX_FMT_SGRBG8)
+			fourcc = V4L2_PIX_FMT_SRGGB10;
+		bpp = (fourcc == V4L2_PIX_FMT_SGRBG8) ? 1 : 2;
+	} else {
+		if (fourcc != V4L2_PIX_FMT_YUYV && fourcc != V4L2_PIX_FMT_UYVY)
+			fourcc = V4L2_PIX_FMT_YUYV;
+		bpp = 2;
+	}
+
+	f->fmt.pix.width        = w;
+	f->fmt.pix.height       = h;
+	f->fmt.pix.pixelformat  = fourcc;
+	f->fmt.pix.field        = V4L2_FIELD_NONE;
+	f->fmt.pix.bytesperline = w * bpp;
+	f->fmt.pix.sizeimage    = w * bpp * h;
+	f->fmt.pix.colorspace   = is_out ? V4L2_COLORSPACE_RAW : V4L2_COLORSPACE_SRGB;
+	return 0;
+}
+
+static int vpac_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct vpac_r5f_ctx *ctx;
+	int ret;
+
+	if (!fh)
+		return -EINVAL;
+	ctx = container_of(fh, struct vpac_r5f_ctx, fh);
+	ret = vpac_try_fmt(file, priv, f);
+	if (ret)
+		return ret;
+	ctx->width = f->fmt.pix.width;
+	ctx->height = f->fmt.pix.height;
+	if (V4L2_TYPE_IS_OUTPUT(f->type))
+		ctx->in_fourcc = f->fmt.pix.pixelformat;
+	else
+		ctx->out_fourcc = f->fmt.pix.pixelformat;
+	vpac_update_sizes(ctx);
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops vpac_ioctl_ops = {
+	.vidioc_querycap         = vpac_querycap,
+	.vidioc_enum_fmt_vid_out = vpac_enum_fmt_out,
+	.vidioc_enum_fmt_vid_cap = vpac_enum_fmt_cap,
+	.vidioc_g_fmt_vid_out    = vpac_g_fmt,
+	.vidioc_g_fmt_vid_cap    = vpac_g_fmt,
+	.vidioc_try_fmt_vid_out  = vpac_try_fmt,
+	.vidioc_try_fmt_vid_cap  = vpac_try_fmt,
+	.vidioc_s_fmt_vid_out    = vpac_s_fmt,
+	.vidioc_s_fmt_vid_cap    = vpac_s_fmt,
+	.vidioc_reqbufs          = v4l2_m2m_ioctl_reqbufs,
+	.vidioc_querybuf         = v4l2_m2m_ioctl_querybuf,
+	.vidioc_qbuf             = v4l2_m2m_ioctl_qbuf,
+	.vidioc_dqbuf            = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_expbuf           = v4l2_m2m_ioctl_expbuf,
+	.vidioc_streamon         = v4l2_m2m_ioctl_streamon,
+	.vidioc_streamoff        = v4l2_m2m_ioctl_streamoff,
+};
+
+static int vpac_open(struct file *file)
+{
+	struct vpac_r5f_dev *dev = video_drvdata(file);
+	struct vpac_r5f_ctx *ctx;
+	int ret;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	ctx->dev = dev;
+	ctx->width = DEF_W;
+	ctx->height = DEF_H;
+	ctx->in_fourcc = V4L2_PIX_FMT_SRGGB10;
+	ctx->out_fourcc = V4L2_PIX_FMT_YUYV;
+	vpac_update_sizes(ctx);
+
+	ctx->r_gain_milli = 1000;
+	ctx->b_gain_milli = 1000;
+	ctx->global_gain_milli = 1000;
+	ctx->black_level = 64;
+	ctx->gamma_enable = 1;
+	ctx->use_ccm = 1;
+
+	v4l2_fh_init(&ctx->fh, &dev->vfd);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 6);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_RED_BALANCE, 100, 4000, 1, 1000);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_BLUE_BALANCE, 100, 4000, 1, 1000);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_GAIN, 100, 4000, 1, 1000);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_BRIGHTNESS, 0, 255, 1, 64);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_GAMMA, 0, 1, 1, 1);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_SATURATION, 0, 1, 1, 1);
+	if (ctx->ctrl_hdl.error) {
+		ret = ctx->ctrl_hdl.error;
+		goto err_ctrl;
+	}
+	ctx->fh.ctrl_handler = &ctx->ctrl_hdl;
+
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->m2m_dev, ctx, vpac_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		goto err_ctrl;
+	}
+
+	v4l2_fh_add(&ctx->fh, file);
+	return 0;
+
+err_ctrl:
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx);
+	return ret;
+}
+
+static int vpac_release(struct file *file)
+{
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct vpac_r5f_ctx *ctx = container_of(fh, struct vpac_r5f_ctx, fh);
+
+	v4l2_fh_del(&ctx->fh, file);
+	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+	kfree(ctx);
+	return 0;
+}
+
+static const struct v4l2_file_operations vpac_fops = {
+	.owner          = THIS_MODULE,
+	.open           = vpac_open,
+	.release        = vpac_release,
+	.poll           = v4l2_m2m_fop_poll,
+	.unlocked_ioctl = video_ioctl2,
+	.mmap           = v4l2_m2m_fop_mmap,
+};
+
+/* ---------------- Sysfs stats ---------------- */
+
+static ssize_t stats_show(struct device *d, struct device_attribute *attr, char *buf)
+{
+	struct vpac_r5f_dev *dev = g_r5f_dev;
+	u64 avg_hw  = dev->frames_ok ? div64_u64(dev->total_hw_us, dev->frames_ok) : 0;
+	u64 avg_rpc = dev->frames_ok ? div64_u64(dev->total_rpc_us, dev->frames_ok) : 0;
+
+	return sysfs_emit(buf,
+			  "frames_ok=%llu frames_err=%llu last_hw_us=%llu avg_hw_us=%llu "
+			  "last_rpc_us=%llu avg_rpc_us=%llu utc=[%u,%u] cq=[%u,%u]\n",
+			  dev->frames_ok, dev->frames_err,
+			  dev->last_hw_us, avg_hw, dev->last_rpc_us, avg_rpc,
+			  dev->utc_in_ch, dev->utc_out_ch,
+			  dev->cq_in_ring, dev->cq_out_ring);
+}
+static DEVICE_ATTR_RO(stats);
+
+/* ---------------- Module Init / Exit ---------------- */
+
+static int __init ti_vpac_viss_r5f_init(void)
+{
+	struct vpac_r5f_dev *dev;
+	struct vpac_r5f_shm __iomem *shm;
+	u32 magic = 0, state = 0;
+	int ret, i;
+
+	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	if (!dev)
+		return -ENOMEM;
+
+	mutex_init(&dev->lock);
+	mutex_init(&dev->rpc_lock);
+	INIT_WORK(&dev->job_work, vpac_r5f_job_work);
+
+	dev->pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
+	if (IS_ERR(dev->pdev)) {
+		ret = PTR_ERR(dev->pdev);
+		goto err_free;
+	}
+	dma_coerce_mask_and_coherent(&dev->pdev->dev, DMA_BIT_MASK(48));
+
+	dev->shm_io = ioremap_wc(VPAC_R5F_SHM_PHYS, VPAC_R5F_SHM_SIZE);
+	if (!dev->shm_io) {
+		ret = -ENOMEM;
+		goto err_pdev;
+	}
+	shm = (struct vpac_r5f_shm __iomem *)dev->shm_io;
+
+	/* Wait up to 2s for mcu2_0 R5F firmware to reach READY */
+	for (i = 0; i < 200; i++) {
+		magic = readl(&shm->magic);
+		state = readl(&shm->state);
+		if (magic == VPAC_R5F_MAGIC && state == VPAC_R5F_STATE_READY)
+			break;
+		if (magic == VPAC_R5F_MAGIC && state == VPAC_R5F_STATE_ERROR) {
+			dev_err(&dev->pdev->dev,
+				"R5F firmware init error: step=%u err=%d\n",
+				readl(&shm->init_step), (s32)readl(&shm->init_err));
+			ret = -EIO;
+			goto err_shm;
+		}
+		msleep(10);
+	}
+	if (magic != VPAC_R5F_MAGIC || state != VPAC_R5F_STATE_READY) {
+		dev_err(&dev->pdev->dev,
+			"R5F firmware not ready (magic=0x%x state=%u step=%u err=%d)\n",
+			magic, state, readl(&shm->init_step), (s32)readl(&shm->init_err));
+		ret = -ENODEV;
+		goto err_shm;
+	}
+
+	dev->seq         = readl(&shm->ack_seq);
+	dev->utc_in_ch   = readl(&shm->utc_in_ch);
+	dev->utc_out_ch  = readl(&shm->utc_out_ch);
+	dev->cq_in_ring  = readl(&shm->cq_in_ring);
+	dev->cq_out_ring = readl(&shm->cq_out_ring);
+
+	dev->wq = alloc_workqueue("vpac_r5f_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
+	if (!dev->wq) {
+		ret = -ENOMEM;
+		goto err_shm;
+	}
+
+	strscpy(dev->v4l2_dev.name, DRV_NAME, sizeof(dev->v4l2_dev.name));
+	ret = v4l2_device_register(&dev->pdev->dev, &dev->v4l2_dev);
+	if (ret)
+		goto err_wq;
+
+	dev->m2m_dev = v4l2_m2m_init(&vpac_r5f_m2m_ops);
+	if (IS_ERR(dev->m2m_dev)) {
+		ret = PTR_ERR(dev->m2m_dev);
+		goto err_v4l2;
+	}
+
+	strscpy(dev->vfd.name, DRV_NAME, sizeof(dev->vfd.name));
+	dev->vfd.fops        = &vpac_fops;
+	dev->vfd.ioctl_ops   = &vpac_ioctl_ops;
+	dev->vfd.release     = video_device_release_empty;
+	dev->vfd.v4l2_dev    = &dev->v4l2_dev;
+	dev->vfd.vfl_dir     = VFL_DIR_M2M;
+	dev->vfd.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
+	dev->vfd.lock        = &dev->lock;
+	video_set_drvdata(&dev->vfd, dev);
+
+	ret = video_register_device(&dev->vfd, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_m2m;
+
+	g_r5f_dev = dev;
+	device_create_file(&dev->pdev->dev, &dev_attr_stats);
+
+	dev_info(&dev->pdev->dev,
+		 "R5F mcu2_0 VPAC0/VISS0 V4L2 M2M ISP registered at /dev/%s (UTC1 ch %u,%u CQ %u,%u)\n",
+		 video_device_node_name(&dev->vfd),
+		 dev->utc_in_ch, dev->utc_out_ch, dev->cq_in_ring, dev->cq_out_ring);
+	return 0;
+
+err_m2m:
+	v4l2_m2m_release(dev->m2m_dev);
+err_v4l2:
+	v4l2_device_unregister(&dev->v4l2_dev);
+err_wq:
+	destroy_workqueue(dev->wq);
+err_shm:
+	iounmap(dev->shm_io);
+err_pdev:
+	platform_device_unregister(dev->pdev);
+err_free:
+	kfree(dev);
+	return ret;
+}
+
+static void __exit ti_vpac_viss_r5f_exit(void)
+{
+	struct vpac_r5f_dev *dev = g_r5f_dev;
+
+	if (!dev)
+		return;
+	device_remove_file(&dev->pdev->dev, &dev_attr_stats);
+	video_unregister_device(&dev->vfd);
+	v4l2_m2m_release(dev->m2m_dev);
+	v4l2_device_unregister(&dev->v4l2_dev);
+	flush_workqueue(dev->wq);
+	destroy_workqueue(dev->wq);
+
+	/* Ask R5F firmware to tear down UTC channels & power off VPAC0 cleanly */
+	mutex_lock(&dev->rpc_lock);
+	r5f_send_cmd(dev, VPAC_R5F_CMD_SHUTDOWN, 0, 0, NULL, NULL, NULL, NULL, NULL);
+	mutex_unlock(&dev->rpc_lock);
+
+	iounmap(dev->shm_io);
+	platform_device_unregister(dev->pdev);
+	kfree(dev);
+	g_r5f_dev = NULL;
+}
+
+module_init(ti_vpac_viss_r5f_init);
+module_exit(ti_vpac_viss_r5f_exit);
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("BeagleBoneAI64-c7x-cameras");
+MODULE_DESCRIPTION("Linux V4L2 M2M frontend for bare-metal mcu2_0 R5F VPAC0/VISS0 ISP");

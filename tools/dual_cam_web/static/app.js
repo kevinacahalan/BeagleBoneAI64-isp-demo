@@ -104,6 +104,7 @@
   }
 
   // Bind CSI0 (IMX219)
+  bindCheckbox("csi0", "hwisp-csi0", "hw_isp");
   bindCheckbox("csi0", "ae-csi0", "ae");
   bindCheckbox("csi0", "awb-csi0", "awb");
   bindCheckbox("csi0", "fliph-csi0", "flip_h");
@@ -168,9 +169,12 @@
     if (cam.status === "error") {
       chip.textContent = `Error: ${cam.error || "stream failed"}`;
     } else if (cam.status === "streaming") {
+      const ispTag = cam.isp_mode === "VPAC0/VISS0"
+        ? `VPAC0/VISS0 (${(cam.hw_vpac_ms || 0).toFixed(1)} ms)`
+        : "A72 SW ISP";
       const aeTag = cam.controls.ae ? cam.controls.ae_mode : "Manual exposure";
       const wbTag = cam.controls.awb ? "AWB" : "Manual WB";
-      chip.textContent = `${aeTag} | ${wbTag} | #${cam.frame_count}`;
+      chip.textContent = `${ispTag} | ${aeTag} | ${wbTag} | #${cam.frame_count}`;
     } else {
       chip.textContent = "Initializing sensor…";
     }
@@ -178,7 +182,9 @@
     document.getElementById(`luma-${camId}`).textContent = cam.stats.mean_luma.toFixed(3);
     document.getElementById(`clip-${camId}`).textContent = `${cam.stats.clip_pct.toFixed(1)}%`;
     document.getElementById(`wb-${camId}`).textContent = `${cam.stats.r_gain.toFixed(2)} / ${cam.stats.b_gain.toFixed(2)}`;
-    document.getElementById(`isp-${camId}`).textContent = `${cam.proc_ms.toFixed(1)} ms`;
+    document.getElementById(`isp-${camId}`).textContent = cam.hw_vpac_ms != null
+      ? `VPAC ${cam.hw_vpac_ms.toFixed(1)} / ${cam.proc_ms.toFixed(1)} ms`
+      : `${cam.proc_ms.toFixed(1)} ms`;
     document.getElementById(`expread-${camId}`).textContent = `${cam.controls.exposure}`;
     document.getElementById(`gainread-${camId}`).textContent = `${cam.controls.analogue_gain}`;
 
@@ -197,6 +203,9 @@
     setDisabled(`bgain-${camId}`, `wrap-bgain-${camId}`, cam.controls.awb);
 
     if (camId === "csi0") {
+      const hwEl = document.getElementById("hwisp-csi0");
+      if (hwEl) hwEl.checked = !!cam.controls.hw_isp;
+      setDisabled("hwisp-csi0", "wrap-hwisp-csi0", !cam.hw_isp_available);
       setDisabled("aetarget-csi0", "wrap-aetarget-csi0", !cam.controls.ae);
       updateSliderValue("aetarget-csi0", "val-aetarget-csi0", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
     } else {

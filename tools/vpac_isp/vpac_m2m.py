@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Python V4L2 M2M client for TI J721E VPAC0/VISS0 hardware ISP drivers.
+
+Works identically with:
+  - Option 1: ti-vpac-viss      (Pure Linux A72 VPAC0/VISS0 driver)
+  - Option 2: ti-vpac-viss-r5f  (Bare-metal Cortex-R5F mcu2_0 + Linux V4L2 M2M)
+"""
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import glob
+import mmap
+import os
+import select
+import struct
+import time
+from typing import Optional, Tuple
+
+# V4L2 constants (Linux aarch64 ABI)
+V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
+V4L2_MEMORY_MMAP = 1
+V4L2_MEMORY_DMABUF = 4
+V4L2_FIELD_NONE = 1
+
+V4L2_CAP_VIDEO_M2M = 0x00008000
+V4L2_CAP_DEVICE_CAPS = 0x80000000
+
+V4L2_CID_BASE = 0x00980900
+V4L2_CID_BRIGHTNESS = V4L2_CID_BASE + 0
+V4L2_CID_SATURATION = V4L2_CID_BASE + 2
+V4L2_CID_RED_BALANCE = V4L2_CID_BASE + 14
+V4L2_CID_BLUE_BALANCE = V4L2_CID_BASE + 15
+V4L2_CID_GAMMA = V4L2_CID_BASE + 16
+V4L2_CID_GAIN = V4L2_CID_BASE + 19
+
+
+def _fourcc(s: str) -> int:
+    b = s.encode("ascii")
+    return b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+
+
+def _IOC(d: int, t: int, nr: int, size: int) -> int:
+    return (d << 30) | (size << 16) | (t << 8) | nr
+
+
+def _IOR(t: int, nr: int, size: int) -> int:
+    return _IOC(2, t, nr, size)
+
+
+def _IOW(t: int, nr: int, size: int) -> int:
+    return _IOC(1, t, nr, size)
+
+
+def _IOWR(t: int, nr: int, size: int) -> int:
+    return _IOC(3, t, nr, size)
+
+
+class v4l2_capability(ctypes.Structure):
+    _fields_ = [
+        ("driver", ctypes.c_char * 16),
+        ("card", ctypes.c_char * 32),
+        ("bus_info", ctypes.c_char * 32),
+        ("version", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint32),
+        ("device_caps", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class v4l2_pix_format(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("pixelformat", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("bytesperline", ctypes.c_uint32),
+        ("sizeimage", ctypes.c_uint32),
+        ("colorspace", ctypes.c_uint32),
+        ("priv", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("ycbcr_enc", ctypes.c_uint32),
+        ("quantization", ctypes.c_uint32),
+        ("xfer_func", ctypes.c_uint32),
+    ]
+
+
+class _fmt_union(ctypes.Union):
+    _fields_ = [
+        ("pix", v4l2_pix_format),
+        ("raw_data", ctypes.c_uint8 * 200),
+    ]
+
+
+class v4l2_format(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),  # 8-byte alignment for union on aarch64
+        ("fmt", _fmt_union),
+    ]
+
+
+class v4l2_requestbuffers(ctypes.Structure):
+    _fields_ = [
+        ("count", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("memory", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint32),
+        ("flags", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 3),
+    ]
+
+
+class timeval(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long)]
+
+
+class v4l2_timecode(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("frames", ctypes.c_uint8),
+        ("seconds", ctypes.c_uint8),
+        ("minutes", ctypes.c_uint8),
+        ("hours", ctypes.c_uint8),
+        ("userbits", ctypes.c_uint8 * 4),
+    ]
+
+
+class _buf_m(ctypes.Union):
+    _fields_ = [
+        ("offset", ctypes.c_uint32),
+        ("userptr", ctypes.c_ulong),
+        ("fd", ctypes.c_int32),
+    ]
+
+
+class v4l2_buffer(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("bytesused", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("timestamp", timeval),
+        ("timecode", v4l2_timecode),
+        ("sequence", ctypes.c_uint32),
+        ("memory", ctypes.c_uint32),
+        ("m", _buf_m),
+        ("length", ctypes.c_uint32),
+        ("reserved2", ctypes.c_uint32),
+        ("request_fd", ctypes.c_int32),
+    ]
+
+
+class v4l2_control(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("value", ctypes.c_int32),
+    ]
+
+
+VIDIOC_QUERYCAP = _IOR(ord("V"), 0, ctypes.sizeof(v4l2_capability))
+VIDIOC_S_FMT = _IOWR(ord("V"), 5, ctypes.sizeof(v4l2_format))
+VIDIOC_REQBUFS = _IOWR(ord("V"), 8, ctypes.sizeof(v4l2_requestbuffers))
+VIDIOC_QUERYBUF = _IOWR(ord("V"), 9, ctypes.sizeof(v4l2_buffer))
+VIDIOC_QBUF = _IOWR(ord("V"), 15, ctypes.sizeof(v4l2_buffer))
+VIDIOC_DQBUF = _IOWR(ord("V"), 17, ctypes.sizeof(v4l2_buffer))
+VIDIOC_STREAMON = _IOW(ord("V"), 18, ctypes.sizeof(ctypes.c_int))
+VIDIOC_STREAMOFF = _IOW(ord("V"), 19, ctypes.sizeof(ctypes.c_int))
+VIDIOC_S_CTRL = _IOWR(ord("V"), 28, ctypes.sizeof(v4l2_control))
+
+
+def find_vpac_m2m_device(driver_prefix: str = "ti-vpac-") -> Optional[Tuple[str, str, str]]:
+    """Return (dev_path, driver, card) for the first matching VPAC VISS M2M node."""
+    for path in sorted(glob.glob("/dev/video*")):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            cap = v4l2_capability()
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
+            caps = cap.device_caps if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) else cap.capabilities
+            drv = cap.driver.decode("ascii", errors="ignore")
+            card = cap.card.decode("ascii", errors="ignore")
+            if (caps & V4L2_CAP_VIDEO_M2M) and drv.startswith(driver_prefix):
+                return (path, drv, card)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return None
+
+
+class VpacVissM2M:
+    """Zero-extra-dependency V4L2 M2M wrapper for hardware VPAC0/VISS0 ISP."""
+
+    def __init__(
+        self,
+        dev_path: Optional[str] = None,
+        width: int = 1640,
+        height: int = 1232,
+        in_fourcc: str = "RG10",
+        out_fourcc: str = "YUYV",
+        dmabuf_in: bool = False,
+        dmabuf_count: int = 4,
+    ):
+        if dev_path is None:
+            found = find_vpac_m2m_device()
+            if found is None:
+                raise RuntimeError("No TI VPAC VISS V4L2 M2M device found (/dev/video*)")
+            dev_path, self.driver, self.card = found
+        else:
+            self.driver = ""
+            self.card = ""
+        self.dev_path = dev_path
+        self.width = width
+        self.height = height
+        self.in_fourcc = in_fourcc
+        self.out_fourcc = out_fourcc
+        self.dmabuf_in = dmabuf_in
+        self.fd = os.open(dev_path, os.O_RDWR)
+
+        cap = v4l2_capability()
+        fcntl.ioctl(self.fd, VIDIOC_QUERYCAP, cap)
+        self.driver = cap.driver.decode("ascii", errors="ignore")
+        self.card = cap.card.decode("ascii", errors="ignore")
+
+        self.in_size = self._set_fmt(V4L2_BUF_TYPE_VIDEO_OUTPUT, width, height, in_fourcc)
+        self.out_size = self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE, width, height, out_fourcc)
+
+        if dmabuf_in:
+            req = v4l2_requestbuffers()
+            req.count = dmabuf_count
+            req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+            req.memory = V4L2_MEMORY_DMABUF
+            fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+            if req.count < 1:
+                raise RuntimeError("REQBUFS DMABUF failed on OUTPUT queue")
+            self._out_mm = None
+        else:
+            self._out_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_OUTPUT)
+        self._cap_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+
+        fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
+        fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
+        self._streaming = True
+
+    def _set_fmt(self, buf_type: int, w: int, h: int, fourcc: str) -> int:
+        fmt = v4l2_format()
+        fmt.type = buf_type
+        fmt.fmt.pix.width = w
+        fmt.fmt.pix.height = h
+        fmt.fmt.pix.pixelformat = _fourcc(fourcc)
+        fmt.fmt.pix.field = V4L2_FIELD_NONE
+        fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt)
+        return fmt.fmt.pix.sizeimage
+
+    def _alloc_and_map(self, buf_type: int) -> mmap.mmap:
+        req = v4l2_requestbuffers()
+        req.count = 1
+        req.type = buf_type
+        req.memory = V4L2_MEMORY_MMAP
+        fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+        if req.count < 1:
+            raise RuntimeError(f"REQBUFS failed for type {buf_type}")
+
+        buf = v4l2_buffer()
+        buf.type = buf_type
+        buf.memory = V4L2_MEMORY_MMAP
+        buf.index = 0
+        fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, buf)
+        return mmap.mmap(
+            self.fd,
+            buf.length,
+            mmap.MAP_SHARED,
+            mmap.PROT_READ | mmap.PROT_WRITE,
+            offset=buf.m.offset,
+        )
+
+    def set_ctrl(self, cid: int, val: int) -> None:
+        c = v4l2_control(id=cid, value=int(val))
+        fcntl.ioctl(self.fd, VIDIOC_S_CTRL, c)
+
+    def set_isp_params(
+        self,
+        r_gain: float = 1.0,
+        b_gain: float = 1.0,
+        global_gain: float = 1.0,
+        black_level: int = 64,
+        gamma: bool = True,
+        ccm: bool = True,
+    ) -> None:
+        self.set_ctrl(V4L2_CID_RED_BALANCE, max(100, min(4000, int(round(r_gain * 1000)))))
+        self.set_ctrl(V4L2_CID_BLUE_BALANCE, max(100, min(4000, int(round(b_gain * 1000)))))
+        self.set_ctrl(V4L2_CID_GAIN, max(100, min(4000, int(round(global_gain * 1000)))))
+        self.set_ctrl(V4L2_CID_BRIGHTNESS, max(0, min(255, int(black_level))))
+        self.set_ctrl(V4L2_CID_GAMMA, 1 if gamma else 0)
+        self.set_ctrl(V4L2_CID_SATURATION, 1 if ccm else 0)
+
+    def process_dmabuf(self, dmabuf_fd: int, buf_index: int = 0, timeout_s: float = 1.0) -> mmap.mmap:
+        """Zero-copy input via DMABUF fd; returns mapped capture buffer (YUYV)."""
+        obuf = v4l2_buffer()
+        obuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+        obuf.memory = V4L2_MEMORY_DMABUF
+        obuf.index = buf_index
+        obuf.m.fd = dmabuf_fd
+        obuf.bytesused = self.in_size
+        obuf.length = self.in_size
+
+        cbuf = v4l2_buffer()
+        cbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+        cbuf.memory = V4L2_MEMORY_MMAP
+        cbuf.index = 0
+
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, obuf)
+
+        r, _, _ = select.select([self.fd], [], [], timeout_s)
+        if not r:
+            raise TimeoutError("VPAC VISS M2M DMABUF timeout")
+
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+        return self._cap_mm
+
+    def process_raw(self, raw_bytes: bytes, timeout_s: float = 1.0) -> bytes:
+        self._out_mm.seek(0)
+        self._out_mm.write(raw_bytes[: self.in_size])
+
+        obuf = v4l2_buffer()
+        obuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+        obuf.memory = V4L2_MEMORY_MMAP
+        obuf.index = 0
+        obuf.bytesused = self.in_size
+
+        cbuf = v4l2_buffer()
+        cbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+        cbuf.memory = V4L2_MEMORY_MMAP
+        cbuf.index = 0
+
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, obuf)
+
+        r, _, _ = select.select([self.fd], [], [], timeout_s)
+        if not r:
+            raise TimeoutError("VPAC VISS M2M timeout waiting for capture buffer")
+
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+
+        self._cap_mm.seek(0)
+        return self._cap_mm.read(self.out_size)
+
+    def close(self) -> None:
+        if getattr(self, "_streaming", False):
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
+                fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
+            except OSError:
+                pass
+            self._streaming = False
+        for attr in ("_out_mm", "_cap_mm"):
+            mm = getattr(self, attr, None)
+            if mm is not None:
+                mm.close()
+                setattr(self, attr, None)
+        if getattr(self, "fd", -1) >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+if __name__ == "__main__":
+    import argparse
+    import cv2
+    import numpy as np
+
+    ap = argparse.ArgumentParser(description="Test & benchmark VPAC VISS V4L2 M2M ISP")
+    ap.add_argument("--raw", default="/tmp/imx219_live.raw", help="Input RG10 raw file")
+    ap.add_argument("--width", type=int, default=1640)
+    ap.add_argument("--height", type=int, default=1232)
+    ap.add_argument("--out-png", default="/tmp/vpac_out.png")
+    ap.add_argument("--iters", type=int, default=50)
+    ap.add_argument("--r-gain", type=float, default=1.0)
+    ap.add_argument("--b-gain", type=float, default=1.0)
+    ap.add_argument("--auto-wb", action="store_true", help="Compute gray-world AWB gains from raw frame")
+    ap.add_argument("--no-ccm", action="store_true")
+    ap.add_argument("--no-gamma", action="store_true")
+    args = ap.parse_args()
+
+    frame_bytes = args.width * args.height * 2
+    with open(args.raw, "rb") as f:
+        raw = f.read(frame_bytes)
+    assert len(raw) == frame_bytes, f"Expected {frame_bytes} bytes, got {len(raw)}"
+
+    r_gain, b_gain = args.r_gain, args.b_gain
+    if args.auto_wb:
+        arr = np.frombuffer(raw, dtype=np.uint16).reshape((args.height, args.width))
+        r_m = max(float(arr[0::8, 0::8].mean()) - 64.0, 1.0)
+        g_m = max(float(((arr[0::8, 1::8].astype(np.float32) + arr[1::8, 0::8].astype(np.float32)) * 0.5).mean()) - 64.0, 1.0)
+        b_m = max(float(arr[1::8, 1::8].mean()) - 64.0, 1.0)
+        r_gain = float(np.clip(g_m / r_m, 0.55, 2.8))
+        b_gain = float(np.clip(g_m / b_m, 0.55, 3.0))
+        print(f"Auto-WB from RAW: r_gain={r_gain:.3f}, b_gain={b_gain:.3f}")
+
+    with VpacVissM2M(width=args.width, height=args.height) as m2m:
+        print(f"Opened {m2m.dev_path}: driver={m2m.driver} card={m2m.card}")
+        m2m.set_isp_params(
+            r_gain=r_gain,
+            b_gain=b_gain,
+            black_level=64,
+            gamma=not args.no_gamma,
+            ccm=not args.no_ccm,
+        )
+        # Warmup
+        yuyv = m2m.process_raw(raw)
+        yuyv_arr = np.frombuffer(yuyv, dtype=np.uint8).reshape((args.height, args.width, 2))
+        bgr = cv2.cvtColor(yuyv_arr, cv2.COLOR_YUV2BGR_YUYV)
+        cv2.imwrite(args.out_png, bgr)
+        print(f"Saved {args.out_png} ({bgr.shape[1]}x{bgr.shape[0]}), mean BGR={bgr.mean(axis=(0,1)).round(1)}")
+
+        # Benchmark loop
+        t0 = time.perf_counter()
+        for _ in range(args.iters):
+            yuyv = m2m.process_raw(raw)
+        dt = time.perf_counter() - t0
+        print(f"Benchmark ({args.iters} frames {args.width}x{args.height}): "
+              f"{dt/args.iters*1000:.2f} ms/frame ({args.iters/dt:.1f} FPS)")

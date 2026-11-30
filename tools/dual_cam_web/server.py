@@ -20,11 +20,13 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
 import cv2
+import numpy as np
 
 # Avoid competing OpenCV thread pools across two concurrent camera threads on dual-core A72
 cv2.setNumThreads(1)
 
 from isp import BayerIsp, FrameStats, Imx219SoftwareAE, IspSettings
+from vpac_m2m import VpacVissM2M, find_vpac_m2m_device
 from v4l2_capture import (
     MediaCameraInfo,
     SubdevControls,
@@ -86,9 +88,16 @@ class CameraWorker:
         self._thread: Optional[threading.Thread] = None
         self._subdev: Optional[SubdevControls] = None
         self._cap: Optional[V4L2MmapCapture] = None
+        self._vpac: Optional[VpacVissM2M] = None
+
+        self.hw_isp_available: bool = False
+        self.hw_isp_enabled: bool = False
+        self.hw_isp_backend: str = ""
+        self.hw_vpac_ms: float = 0.0
 
         self.latest_jpeg: Optional[bytes] = None
         self.latest_raw: Optional[bytes] = None
+        self.latest_hw_bgr: Optional[np.ndarray] = None
         self.latest_seq: int = 0
         self.latest_stats = FrameStats()
         self.fps: float = 0.0
@@ -130,10 +139,38 @@ class CameraWorker:
             self._subdev = SubdevControls(self.info.sensor_subdev)
             self._init_sensor_controls()
 
-            self._cap = V4L2MmapCapture(self.info.video_dev, self.width, self.height, self.fourcc, num_buffers=4)
+            self._cap = V4L2MmapCapture(
+                self.info.video_dev,
+                self.width,
+                self.height,
+                self.fourcc,
+                num_buffers=4,
+                export_dmabuf=self.is_imx219,
+            )
             self._cap.open_and_start()
             self.width = self._cap.width
             self.height = self._cap.height
+
+            if self.is_imx219:
+                found_vpac = find_vpac_m2m_device()
+                if found_vpac is not None:
+                    try:
+                        self._vpac = VpacVissM2M(
+                            dev_path=found_vpac[0],
+                            width=self.width,
+                            height=self.height,
+                            in_fourcc=self.fourcc,
+                            out_fourcc="YUYV",
+                            dmabuf_in=True,
+                            dmabuf_count=4,
+                        )
+                        with self._lock:
+                            self.hw_isp_available = True
+                            self.hw_isp_enabled = True
+                            self.hw_isp_backend = self._vpac.card
+                    except Exception as exc:
+                        sys.stderr.write(f"[csi0] VPAC M2M init skipped: {exc}\n")
+                        self._vpac = None
 
             with self._lock:
                 self.status = "streaming"
@@ -141,28 +178,83 @@ class CameraWorker:
 
             last_t = time.monotonic()
             while not self._stop_event.is_set():
-                raw = self._cap.read_frame(timeout_s=1.5)
-                if raw is None:
+                grabbed = self._cap.grab_frame(timeout_s=1.5)
+                if grabbed is None:
                     with self._lock:
                         self.timeout_count += 1
                     continue
 
-                now = time.monotonic()
-                dt = now - last_t
-                last_t = now
-                inst_fps = 1.0 / max(dt, 1e-4)
+                buf_idx, mm, nbytes, dmabuf_fd = grabbed
+                raw: Optional[bytes] = None
+                hw_bgr_full: Optional[np.ndarray] = None
+                vpac_ms = 0.0
+                try:
+                    now = time.monotonic()
+                    dt = now - last_t
+                    last_t = now
+                    inst_fps = 1.0 / max(dt, 1e-4)
 
-                with self._lock:
-                    settings_copy = IspSettings(**self.settings.__dict__)
-                    ae_on = self.ae_enabled
-                    ae_target = self.ae_target
+                    with self._lock:
+                        settings_copy = IspSettings(**self.settings.__dict__)
+                        ae_on = self.ae_enabled
+                        ae_target = self.ae_target
+                        use_hw = self.hw_isp_enabled and (self._vpac is not None) and (dmabuf_fd >= 0)
 
-                t_proc0 = time.perf_counter()
-                bgr, stats = self.isp.process_preview(raw, self.width, self.height, settings_copy)
-                ok, jpg_buf = cv2.imencode(
-                    ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), settings_copy.jpeg_quality]
-                )
-                proc_ms = (time.perf_counter() - t_proc0) * 1000.0
+                    t_proc0 = time.perf_counter()
+                    if use_hw and self._vpac is not None:
+                        # Lightweight 1/64th RAW10 subsample for AE + Gray-World AWB (zero full copy)
+                        raw_view = np.frombuffer(mm, dtype=np.uint16, count=self.width * self.height).reshape(
+                            (self.height, self.width)
+                        )
+                        denom = 1023.0 - 64.0
+                        rs = raw_view[0::8, 0::8]
+                        gs = (raw_view[0::8, 1::8].astype(np.uint32) + raw_view[1::8, 0::8].astype(np.uint32)) >> 1
+                        bs = raw_view[1::8, 1::8]
+                        r_mean = max(float(rs.mean()) - 64.0, 0.5) / denom
+                        g_mean = max(float(gs.mean()) - 64.0, 0.5) / denom
+                        b_mean = max(float(bs.mean()) - 64.0, 0.5) / denom
+                        p99 = max(float(np.percentile(gs, 99)) - 64.0, 0.0) / denom
+                        clip_pct = float((gs >= 1019).mean() * 100.0)
+                        del raw_view
+
+                        r_gain, b_gain = self.isp._update_awb(r_mean, g_mean, b_mean, settings_copy)
+                        self._vpac.set_isp_params(
+                            r_gain=r_gain,
+                            b_gain=b_gain,
+                            black_level=64,
+                            gamma=(settings_copy.gamma > 1.05),
+                            ccm=True,
+                        )
+                        t_hw0 = time.perf_counter()
+                        cap_mm = self._vpac.process_dmabuf(dmabuf_fd, buf_index=buf_idx)
+                        vpac_ms = (time.perf_counter() - t_hw0) * 1000.0
+
+                        yuyv_view = np.frombuffer(cap_mm, dtype=np.uint8, count=self.width * self.height * 2).reshape(
+                            (self.height, self.width, 2)
+                        )
+                        hw_bgr_full = cv2.cvtColor(yuyv_view, cv2.COLOR_YUV2BGR_YUYV)
+                        del yuyv_view
+                        hw_bgr_full = self.isp._apply_flips(hw_bgr_full, settings_copy)
+                        bgr = hw_bgr_full[::2, ::2]
+                        stats = FrameStats(
+                            mean_luma=round(g_mean, 4),
+                            p99_luma=round(p99, 4),
+                            clip_pct=round(clip_pct, 2),
+                            r_gain=round(r_gain, 3),
+                            g_gain=1.0,
+                            b_gain=round(b_gain, 3),
+                        )
+                    else:
+                        raw = bytes(memoryview(mm)[:nbytes])
+                        bgr, stats = self.isp.process_preview(raw, self.width, self.height, settings_copy)
+
+                    ok, jpg_buf = cv2.imencode(
+                        ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), settings_copy.jpeg_quality]
+                    )
+                    proc_ms = (time.perf_counter() - t_proc0) * 1000.0
+                finally:
+                    self._cap.release_frame(buf_idx)
+
                 if not ok:
                     continue
                 jpg_bytes = jpg_buf.tobytes()
@@ -197,12 +289,15 @@ class CameraWorker:
                 with self._cond:
                     self.latest_jpeg = jpg_bytes
                     self.latest_raw = raw
+                    self.latest_hw_bgr = hw_bgr_full
                     self.latest_stats = stats
                     self.latest_seq += 1
                     self.frame_count += 1
                     self.preview_res = (int(bgr.shape[1]), int(bgr.shape[0]))
                     self.fps = inst_fps if self.fps == 0.0 else (0.85 * self.fps + 0.15 * inst_fps)
                     self.proc_ms = proc_ms if self.proc_ms == 0.0 else (0.85 * self.proc_ms + 0.15 * proc_ms)
+                    if vpac_ms > 0.0:
+                        self.hw_vpac_ms = vpac_ms if self.hw_vpac_ms == 0.0 else (0.85 * self.hw_vpac_ms + 0.15 * vpac_ms)
                     self._cond.notify_all()
         except Exception as exc:
             with self._cond:
@@ -210,6 +305,9 @@ class CameraWorker:
                 self.error = str(exc)
                 self._cond.notify_all()
         finally:
+            if self._vpac is not None:
+                self._vpac.close()
+                self._vpac = None
             if self._cap is not None:
                 self._cap.close()
                 self._cap = None
@@ -225,12 +323,16 @@ class CameraWorker:
 
     def render_snapshot_png(self) -> Optional[bytes]:
         with self._lock:
+            hw_bgr = self.latest_hw_bgr
             raw = self.latest_raw
             settings_copy = IspSettings(**self.settings.__dict__)
             w, h = self.width, self.height
-        if raw is None:
+        if hw_bgr is not None:
+            bgr_full = hw_bgr
+        elif raw is not None:
+            bgr_full = self.isp.process_full_snapshot(raw, w, h, settings_copy)
+        else:
             return None
-        bgr_full = self.isp.process_full_snapshot(raw, w, h, settings_copy)
         ok, png_buf = cv2.imencode(".png", bgr_full, [int(cv2.IMWRITE_PNG_COMPRESSION), 3])
         return png_buf.tobytes() if ok else None
 
@@ -272,6 +374,8 @@ class CameraWorker:
                 self.settings.jpeg_quality = max(40, min(95, int(payload["jpeg_quality"])))
 
             if self.is_imx219:
+                if "hw_isp" in payload and self.hw_isp_available:
+                    self.hw_isp_enabled = bool(payload["hw_isp"])
                 if "ae" in payload:
                     self.ae_enabled = bool(payload["ae"])
                     if self.ae_enabled and self.sw_ae:
@@ -339,6 +443,10 @@ class CameraWorker:
             "bit_depth": self.bit_depth,
             "fps": round(self.fps, 1),
             "proc_ms": round(self.proc_ms, 1),
+            "hw_vpac_ms": round(self.hw_vpac_ms, 2) if (self.hw_isp_enabled and self.hw_isp_available) else None,
+            "isp_mode": "VPAC0/VISS0" if (self.hw_isp_enabled and self.hw_isp_available) else "A72 SW",
+            "hw_isp_available": self.hw_isp_available,
+            "hw_isp_backend": self.hw_isp_backend,
             "frame_count": self.frame_count,
             "timeouts": self.timeout_count,
             "stats": {
@@ -362,6 +470,7 @@ class CameraWorker:
                 "analogue_gain_max": 232 if self.is_imx219 else 28,
                 "vblank": self.vblank,
                 "awb": self.settings.awb,
+                "hw_isp": self.hw_isp_enabled and self.hw_isp_available,
                 "r_gain": round(self.isp.awb_r if self.settings.awb else self.settings.r_gain, 3),
                 "b_gain": round(self.isp.awb_b if self.settings.awb else self.settings.b_gain, 3),
                 "gamma": round(self.settings.gamma, 2),

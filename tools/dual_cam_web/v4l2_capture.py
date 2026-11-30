@@ -150,11 +150,23 @@ class v4l2_control(ctypes.Structure):
     ]
 
 
+class v4l2_exportbuffer(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("index", ctypes.c_uint32),
+        ("plane", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("fd", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32 * 11),
+    ]
+
+
 VIDIOC_G_FMT = _IOWR("V", 4, v4l2_format)
 VIDIOC_S_FMT = _IOWR("V", 5, v4l2_format)
 VIDIOC_REQBUFS = _IOWR("V", 8, v4l2_requestbuffers)
 VIDIOC_QUERYBUF = _IOWR("V", 9, v4l2_buffer)
 VIDIOC_QBUF = _IOWR("V", 15, v4l2_buffer)
+VIDIOC_EXPBUF = _IOWR("V", 16, v4l2_exportbuffer)
 VIDIOC_DQBUF = _IOWR("V", 17, v4l2_buffer)
 VIDIOC_STREAMON = _IOW("V", 18, ctypes.c_int)
 VIDIOC_STREAMOFF = _IOW("V", 19, ctypes.c_int)
@@ -299,14 +311,24 @@ class SubdevControls:
 class V4L2MmapCapture:
     """Zero-copy V4L2 MMAP capture stream for raw Bayer frames."""
 
-    def __init__(self, video_dev: str, width: int, height: int, fourcc_str: str, num_buffers: int = 4):
+    def __init__(
+        self,
+        video_dev: str,
+        width: int,
+        height: int,
+        fourcc_str: str,
+        num_buffers: int = 4,
+        export_dmabuf: bool = False,
+    ):
         self.video_dev = video_dev
         self.width = width
         self.height = height
         self.fourcc_str = fourcc_str
         self.num_buffers = num_buffers
+        self.export_dmabuf = export_dmabuf
         self.fd: int = -1
         self.buffers: list[mmap.mmap] = []
+        self.dmabuf_fds: list[int] = []
         self.bytesperline: int = 0
         self.sizeimage: int = 0
         self._streaming = False
@@ -335,6 +357,7 @@ class V4L2MmapCapture:
             raise RuntimeError(f"{self.video_dev}: insufficient V4L2 buffers ({req.count})")
 
         self.buffers = []
+        self.dmabuf_fds = []
         for idx in range(req.count):
             buf = v4l2_buffer()
             buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
@@ -349,13 +372,27 @@ class V4L2MmapCapture:
                 offset=buf.m.offset,
             )
             self.buffers.append(mm)
+            if self.export_dmabuf:
+                exp = v4l2_exportbuffer()
+                exp.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+                exp.index = idx
+                exp.plane = 0
+                exp.flags = os.O_CLOEXEC | os.O_RDWR
+                try:
+                    fcntl.ioctl(self.fd, VIDIOC_EXPBUF, exp)
+                    self.dmabuf_fds.append(int(exp.fd))
+                except OSError:
+                    self.dmabuf_fds.append(-1)
+            else:
+                self.dmabuf_fds.append(-1)
             fcntl.ioctl(self.fd, VIDIOC_QBUF, buf)
 
         buf_type = ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE)
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, buf_type)
         self._streaming = True
 
-    def read_frame(self, timeout_s: float = 2.0) -> Optional[bytes]:
+    def grab_frame(self, timeout_s: float = 2.0) -> Optional[tuple[int, mmap.mmap, int, int]]:
+        """Dequeue a buffer without copying; caller MUST call release_frame(idx)."""
         if not self._streaming:
             return None
         r, _, _ = select.select([self.fd], [], [], timeout_s)
@@ -370,10 +407,29 @@ class V4L2MmapCapture:
         except BlockingIOError:
             return None
 
+        idx = int(buf.index)
         nbytes = int(buf.bytesused) or self.sizeimage
-        data = bytes(memoryview(self.buffers[buf.index])[:nbytes])
+        dfd = self.dmabuf_fds[idx] if idx < len(self.dmabuf_fds) else -1
+        return idx, self.buffers[idx], nbytes, dfd
+
+    def release_frame(self, idx: int) -> None:
+        if not self._streaming:
+            return
+        buf = v4l2_buffer()
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+        buf.memory = V4L2_MEMORY_MMAP
+        buf.index = idx
         fcntl.ioctl(self.fd, VIDIOC_QBUF, buf)
-        return data
+
+    def read_frame(self, timeout_s: float = 2.0) -> Optional[bytes]:
+        grabbed = self.grab_frame(timeout_s=timeout_s)
+        if grabbed is None:
+            return None
+        idx, mm, nbytes, _ = grabbed
+        try:
+            return bytes(memoryview(mm)[:nbytes])
+        finally:
+            self.release_frame(idx)
 
     def close(self) -> None:
         if self._streaming and self.fd >= 0:
@@ -383,6 +439,13 @@ class V4L2MmapCapture:
             except OSError:
                 pass
             self._streaming = False
+        for dfd in self.dmabuf_fds:
+            if dfd >= 0:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+        self.dmabuf_fds = []
         for mm in self.buffers:
             try:
                 mm.close()
