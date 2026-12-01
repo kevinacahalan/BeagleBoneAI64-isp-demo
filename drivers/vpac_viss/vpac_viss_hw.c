@@ -296,14 +296,34 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(rawfe, 0xD4U, 0U);
 	viss_wr32(rawfe, 0xD8U, (512U << 16) | 512U);
 	viss_wr32(rawfe, 0xDCU, (512U << 16) | 512U);
-	/* WDRMRG1/2 bypass with max clip, DPC/LSC bypass */
+	/* WDRMRG1/2 bypass with max clip, LUTDPC bypass, LSC bypass */
 	viss_wr32(rawfe, 0xE0U, 0U);
 	viss_wr32(rawfe, 0x114U, 0x000FFFFFU);
 	viss_wr32(rawfe, 0x118U, 0U);
 	viss_wr32(rawfe, 0x14CU, 0x000FFFFFU);
 	viss_wr32(rawfe, 0x150U, 0xFFFF0000U);
 	viss_wr32(rawfe, 0x154U, 0U);
-	viss_wr32(rawfe, 0x158U, 0U);
+	/*
+	 * Hardware On-The-Fly Defect Pixel Correction (OTFDPC) in RAWFE:
+	 * Eliminates isolated hot/dead Bayer photosites (e.g. blue/green/red
+	 * specks at high analog gain on IMX219) before WB2 and FlexCFA.
+	 * 8 piecewise-linear threshold/slope knees at input 0, 512, 1024, ...
+	 * (U16 threshold in [15:0], S12Q8 slope in [27:16]).
+	 */
+	if (p->in_bits > 8U) {
+		static const viss_u16 dpc_thr[8] = {
+			28U, 68U, 108U, 188U, 348U, 668U, 1308U, 2588U
+		};
+		const viss_u32 dpc_slp = 20U; /* ~0.078 in S12Q8 */
+		viss_u32 k;
+
+		for (k = 0U; k < 8U; k++)
+			viss_wr32(rawfe, 0x15CU + k * 4U,
+				  (dpc_slp << 16) | dpc_thr[k]);
+		viss_wr32(rawfe, 0x158U, 1U); /* OTFDPC_EN = 1 */
+	} else {
+		viss_wr32(rawfe, 0x158U, 0U);
+	}
 	viss_wr32(rawfe, 0x17CU, 0U);
 
 	/* VISS_FCP_CFA: 6x6 Bayer demosaic -> 12-bit RGB */

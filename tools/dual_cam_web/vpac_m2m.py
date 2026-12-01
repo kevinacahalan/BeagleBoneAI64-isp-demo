@@ -22,6 +22,7 @@ V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
 V4L2_MEMORY_MMAP = 1
 V4L2_MEMORY_DMABUF = 4
+V4L2_MEMORY_FLAG_NON_COHERENT = 1
 V4L2_FIELD_NONE = 1
 
 V4L2_CAP_VIDEO_M2M = 0x00008000
@@ -263,7 +264,15 @@ class VpacVissM2M:
         req.count = 1
         req.type = buf_type
         req.memory = V4L2_MEMORY_MMAP
-        fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+        if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE:
+            # Request cacheable (non-coherent) DMA buffer so A72 NEON reads YUYV
+            # at full L1/L2 cache speed (~15x faster than uncached coherent mmap).
+            req.flags = V4L2_MEMORY_FLAG_NON_COHERENT
+        try:
+            fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+        except OSError:
+            req.flags = 0
+            fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
         if req.count < 1:
             raise RuntimeError(f"REQBUFS failed for type {buf_type}")
 

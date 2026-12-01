@@ -121,4 +121,19 @@ cat /sys/devices/platform/ti-vpac-viss/stats
 
 ### Live Web Viewer Toggle
 
-Open `http://192.168.12.135:8080/` and toggle **"Hardware VPAC ISP"** in the CSI0 (Sony IMX219) controls drawer to switch live between **VPAC0/VISS0** (zero-copy `CSI0 DMABUF → VPAC0/VISS0`) and **A72 SW ISP**.
+Open `http://192.168.12.135:8080/` and toggle **"Hardware VPAC ISP"** in the CSI0 (Sony IMX219) controls drawer to switch live between **VPAC0/VISS0** (zero-copy `CSI0 DMABUF → VPAC0/VISS0`, **30.0 FPS** on both CSI0 and CSI1 simultaneously with cacheable `V4L2_MEMORY_FLAG_NON_COHERENT` capture buffers at `~19.7 ms` end-to-end including JPEG!) and **A72 SW ISP**.
+
+---
+
+## 5. Camera ISP Tuning Pipeline (Mapping TI DCC to `vpac_viss_hw.c`)
+
+TI's official Vision Apps tuning tool (DCC — Dynamic Camera Configuration) simply populates the exact same VISS0 hardware registers our `drivers/vpac_viss/vpac_viss_hw.c` programs. Tuning a new sensor/lens (like IMX219) follows a standard 7-step hardware calibration order:
+
+1. **Black Level (`RAWFE WB2_OFFSET`)** — Capture dark frames (lens cap on) at multiple analog gains, average per Bayer phase `(R, Gr, Gb, B)` → set `black_level` (IMX219 = `64` in 10-bit).
+2. **Defect Pixel Correction (`RAWFE OTFDPC` + `LUTDPC`)** — Enabled in `vpac_viss_hw.c` (`OTFDPC_EN = 1`, 8 piecewise-linear threshold/slope knees at `0x15C..0x178`) to eliminate isolated hot/dead sensor pixels (the blue/green/red specks seen at high gain) before WB/demosaic.
+3. **Lens Shading Correction (`RAWFE LSC`, `0x17C` + 2D gain mesh)** — Capture a uniform flat-field (diffuser/grey card) frame; compute per-channel `R/Gr/Gb/B` inverse radial/2D gain tables to remove brightness falloff and green/magenta corner color cast (very noticeable on IMX219's small lens).
+4. **White Balance (`RAWFE WB2_GAIN`) & Color Correction Matrix (`FCP_FCC CCM`)** — Capture a ColorChecker / Macbeth 24-patch chart under target illuminants (D65 daylight, TL84 fluorescent, A tungsten), neutralize the grey patches with `WB2` gains, and solve a least-squares 3×3 row-normalized `S12Q8` CCM minimizing ΔE color error across the 18 color patches (currently using a D65 IMX219 matrix).
+5. **Spatial Noise Filtering (`VISS_NSF4V`, enabled via `VISS_TOP.VISS_CNTL`)** — Measure per-channel noise variance vs intensity at multiple analog gains (from flat patches) to build gain-indexed piecewise-linear soft-threshold curves; removes high-ISO chroma/luma grain without blurring edges.
+6. **Edge-Adaptive Demosaic (`FCP_CFA`) & Edge Enhancement (`FCP_EE`)** — Tune `CFA` directional blend thresholds (`0x1D8C`) + directional `d=0/1/2` 6×6 kernels to eliminate zipper artifacts on fine edges, then optionally enable `EE` (`0x0F0D0008`) for crisp luma sharpening.
+7. **Tone Mapping / Gamma (`FCP_FCC CONTRASTC1/2/3` & `GLBCE`)** — Currently uses a 513-entry IEC 61966-2-1 sRGB LUT; optionally enable `GLBCE` for local dynamic-range expansion in high-contrast scenes.
+

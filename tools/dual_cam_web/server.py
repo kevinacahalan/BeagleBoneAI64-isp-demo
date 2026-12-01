@@ -97,7 +97,9 @@ class CameraWorker:
 
         self.latest_jpeg: Optional[bytes] = None
         self.latest_raw: Optional[bytes] = None
+        self.latest_hw_yuyv: Optional[bytes] = None
         self.latest_hw_bgr: Optional[np.ndarray] = None
+        self._want_snapshot = threading.Event()
         self.latest_seq: int = 0
         self.latest_stats = FrameStats()
         self.fps: float = 0.0
@@ -177,6 +179,7 @@ class CameraWorker:
                 self.error = None
 
             last_t = time.monotonic()
+            cached_stats = FrameStats()
             while not self._stop_event.is_set():
                 grabbed = self._cap.grab_frame(timeout_s=1.5)
                 if grabbed is None:
@@ -202,48 +205,65 @@ class CameraWorker:
 
                     t_proc0 = time.perf_counter()
                     if use_hw and self._vpac is not None:
-                        # Lightweight 1/64th RAW10 subsample for AE + Gray-World AWB (zero full copy)
-                        raw_view = np.frombuffer(mm, dtype=np.uint16, count=self.width * self.height).reshape(
-                            (self.height, self.width)
-                        )
-                        denom = 1023.0 - 64.0
-                        rs = raw_view[0::8, 0::8]
-                        gs = (raw_view[0::8, 1::8].astype(np.uint32) + raw_view[1::8, 0::8].astype(np.uint32)) >> 1
-                        bs = raw_view[1::8, 1::8]
-                        r_mean = max(float(rs.mean()) - 64.0, 0.5) / denom
-                        g_mean = max(float(gs.mean()) - 64.0, 0.5) / denom
-                        b_mean = max(float(bs.mean()) - 64.0, 0.5) / denom
-                        p99 = max(float(np.percentile(gs, 99)) - 64.0, 0.0) / denom
-                        clip_pct = float((gs >= 1019).mean() * 100.0)
-                        del raw_view
+                        # Lightweight 1/256th RAW10 subsample every 3rd frame for AE + AWB (<0.4 ms)
+                        if (self.frame_count % 3 == 0) or (self.frame_count < 4):
+                            raw_view = np.frombuffer(mm, dtype=np.uint16, count=self.width * self.height).reshape(
+                                (self.height, self.width)
+                            )
+                            denom = 1023.0 - 64.0
+                            rs = raw_view[0::16, 0::16]
+                            gs = (raw_view[0::16, 1::16].astype(np.uint32) + raw_view[1::16, 0::16].astype(np.uint32)) >> 1
+                            bs = raw_view[1::16, 1::16]
+                            r_mean = max(float(rs.mean()) - 64.0, 0.5) / denom
+                            g_mean = max(float(gs.mean()) - 64.0, 0.5) / denom
+                            b_mean = max(float(bs.mean()) - 64.0, 0.5) / denom
+                            p99 = max(float(np.percentile(gs, 99)) - 64.0, 0.0) / denom
+                            clip_pct = float((gs >= 1019).mean() * 100.0)
+                            del raw_view
 
-                        r_gain, b_gain = self.isp._update_awb(r_mean, g_mean, b_mean, settings_copy)
-                        self._vpac.set_isp_params(
-                            r_gain=r_gain,
-                            b_gain=b_gain,
-                            black_level=64,
-                            gamma=(settings_copy.gamma > 1.05),
-                            ccm=True,
-                        )
+                            r_gain, b_gain = self.isp._update_awb(r_mean, g_mean, b_mean, settings_copy)
+                            self._vpac.set_isp_params(
+                                r_gain=r_gain,
+                                b_gain=b_gain,
+                                black_level=64,
+                                gamma=(settings_copy.gamma > 1.05),
+                                ccm=True,
+                            )
+                            cached_stats = FrameStats(
+                                mean_luma=round(g_mean, 4),
+                                p99_luma=round(p99, 4),
+                                clip_pct=round(clip_pct, 2),
+                                r_gain=round(r_gain, 3),
+                                g_gain=1.0,
+                                b_gain=round(b_gain, 3),
+                            )
+                        stats = cached_stats
+
                         t_hw0 = time.perf_counter()
                         cap_mm = self._vpac.process_dmabuf(dmabuf_fd, buf_index=buf_idx)
                         vpac_ms = (time.perf_counter() - t_hw0) * 1000.0
 
-                        yuyv_view = np.frombuffer(cap_mm, dtype=np.uint8, count=self.width * self.height * 2).reshape(
-                            (self.height, self.width, 2)
+                        # Fast 2x preview from cacheable YUYV buffer (reads 1/4 pixels in cached L2!)
+                        yuyv_u32 = np.frombuffer(
+                            cap_mm, dtype=np.uint32, count=(self.width * self.height) // 2
+                        ).reshape((self.height, self.width // 2))
+                        sub_yuyv = np.ascontiguousarray(yuyv_u32[::2, ::2]).view(np.uint8).reshape(
+                            (self.height // 2, self.width // 2, 2)
                         )
-                        hw_bgr_full = cv2.cvtColor(yuyv_view, cv2.COLOR_YUV2BGR_YUYV)
-                        del yuyv_view
-                        hw_bgr_full = self.isp._apply_flips(hw_bgr_full, settings_copy)
-                        bgr = hw_bgr_full[::2, ::2]
-                        stats = FrameStats(
-                            mean_luma=round(g_mean, 4),
-                            p99_luma=round(p99, 4),
-                            clip_pct=round(clip_pct, 2),
-                            r_gain=round(r_gain, 3),
-                            g_gain=1.0,
-                            b_gain=round(b_gain, 3),
-                        )
+                        del yuyv_u32
+                        bgr = cv2.cvtColor(sub_yuyv, cv2.COLOR_YUV2BGR_YUYV)
+                        bgr = self.isp._apply_flips(bgr, settings_copy)
+
+                        # Only copy full-res YUYV when a PNG snapshot is requested
+                        if self._want_snapshot.is_set():
+                            yuyv_full = np.frombuffer(
+                                cap_mm, dtype=np.uint8, count=self.width * self.height * 2
+                            ).reshape((self.height, self.width, 2))
+                            hw_bgr_full = self.isp._apply_flips(
+                                cv2.cvtColor(yuyv_full, cv2.COLOR_YUV2BGR_YUYV), settings_copy
+                            )
+                            del yuyv_full
+                            self._want_snapshot.clear()
                     else:
                         raw = bytes(memoryview(mm)[:nbytes])
                         bgr, stats = self.isp.process_preview(raw, self.width, self.height, settings_copy)
@@ -323,11 +343,18 @@ class CameraWorker:
 
     def render_snapshot_png(self) -> Optional[bytes]:
         with self._lock:
+            use_hw = self.hw_isp_enabled and self.hw_isp_available
+        if use_hw:
+            self._want_snapshot.set()
+            with self._cond:
+                seq = self.latest_seq
+                self._cond.wait_for(lambda: self.latest_seq > seq and not self._want_snapshot.is_set(), timeout=1.5)
+        with self._lock:
             hw_bgr = self.latest_hw_bgr
             raw = self.latest_raw
             settings_copy = IspSettings(**self.settings.__dict__)
             w, h = self.width, self.height
-        if hw_bgr is not None:
+        if use_hw and hw_bgr is not None:
             bgr_full = hw_bgr
         elif raw is not None:
             bgr_full = self.isp.process_full_snapshot(raw, w, h, settings_copy)

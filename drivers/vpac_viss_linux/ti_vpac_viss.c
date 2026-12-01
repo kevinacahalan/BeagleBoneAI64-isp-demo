@@ -674,6 +674,7 @@ static int vpac_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->ops = &vpac_vb2_ops;
 	dst_vq->mem_ops = &vb2_dma_contig_memops;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst_vq->allow_cache_hints = 1;
 	dst_vq->lock = &ctx->dev->lock;
 	dst_vq->dev = &ctx->dev->pdev->dev;
 	return vb2_queue_init(dst_vq);

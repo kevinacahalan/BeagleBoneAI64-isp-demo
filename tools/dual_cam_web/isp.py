@@ -193,11 +193,16 @@ class BayerIsp:
 class Imx219SoftwareAE:
     """Damped software auto-exposure controller for Sony IMX219 (manual-only sensor).
 
-    Splits total exposure value (exposure_lines * analog_gain) across:
-      1) exposure 4..1700 lines at vblank=475 (~30 FPS) and gain=1x
-      2) analog gain up to 4x (reg=192) while keeping 30 FPS
-      3) extended vblank up to 4500 lines (exposure up to 5700 lines) for dim scenes
-      4) analog gain up to 8.5x (reg=226) as final boost
+    At 1640x1232 (pixel_rate=364.8 MHz, line_length=3560 px => 9.76 us/line):
+      - vblank=475  (1707 lines) = 60.0 FPS
+      - vblank=2184 (3416 lines) = 30.0 FPS
+
+    Partitions total EV (exposure_lines * analog_gain * digital_gain) to hold
+    a >= 30 FPS sensor floor (and 60 FPS in well-lit scenes):
+      1) exposure 4..1700 lines at vblank=475 (60 FPS) and gain=1x
+      2) exposure 1700..3400 lines (60 -> 30 FPS) at gain=1x
+      3) analog gain up to 10.67x (reg=232) while locked at 30 FPS
+      4) digital gain up to 4.0x (reg=1024) while still locked at 30 FPS
     """
 
     def __init__(self, target_luma: float = 0.24):
@@ -245,31 +250,27 @@ class Imx219SoftwareAE:
 
         # Damped multiplicative update
         step_factor = float(np.clip(ratio ** 0.55, 0.55, 1.85))
-        self.ev = float(np.clip(self.ev * step_factor, 10.0, 5700.0 * 9.0 * 2.5))
+        self.ev = float(np.clip(self.ev * step_factor, 10.0, 3400.0 * 10.67 * 4.0))
 
-        # Partition EV into (exposure, vblank, analog_gain, digital_gain)
+        # Partition EV into (exposure, vblank, analog_gain, digital_gain) with 30 FPS floor
         dgain = 256
         if self.ev <= 1700.0:
             exp = max(4, int(round(self.ev)))
             vblank = 475
             again = 0
-        elif self.ev <= 1700.0 * 4.0:
-            exp = 1700
-            vblank = 475
-            again = self.gain_to_reg(self.ev / 1700.0)
-        elif self.ev <= 5700.0 * 4.0:
-            exp = min(5700, int(round(self.ev / 4.0)))
+        elif self.ev <= 3400.0:
+            exp = min(3400, int(round(self.ev)))
             vblank = max(475, exp - 1228)
-            again = self.gain_to_reg(4.0)
-        elif self.ev <= 5700.0 * 9.0:
-            exp = 5700
-            vblank = 4500
-            again = self.gain_to_reg(self.ev / 5700.0)
+            again = 0
+        elif self.ev <= 3400.0 * 10.67:
+            exp = 3400
+            vblank = 2184
+            again = self.gain_to_reg(self.ev / 3400.0)
         else:
-            exp = 5700
-            vblank = 4500
-            again = self.gain_to_reg(9.0)
-            dgain = int(np.clip(round(256.0 * (self.ev / (5700.0 * 9.0))), 256, 640))
+            exp = 3400
+            vblank = 2184
+            again = 232
+            dgain = int(np.clip(round(256.0 * (self.ev / (3400.0 * 10.67))), 256, 1024))
 
         changed = (
             abs(exp - self.last_exposure) >= 2
