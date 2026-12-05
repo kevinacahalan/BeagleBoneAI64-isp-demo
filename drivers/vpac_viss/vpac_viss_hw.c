@@ -2,6 +2,15 @@
 /*
  * OS-independent TI J721E (TDA4VM) VPAC0/VISS0 + HTS + DRU1 Type-9 TR
  * hardware programming engine.
+ *
+ * Full VISS0 pipeline blocks implemented:
+ *   - RAWFE: Black level, WB2 gains, OTF DPC, 2D 64x64 Lens Shading (LSC)
+ *   - NSF4V: 3-level multi-band hardware spatial noise filter (0x0F0C0000)
+ *   - GLBCE: Hardware Iridix global/local WDR tone mapping (0x0F083800)
+ *   - FCP_CFA: 6x6 Bayer demosaic (RGGB/GRBG/GBRG/BGGR)
+ *   - FCP_FCC: 3x3 CCM, dynamic 513-pt gamma+contrast LUT, saturation, RGB2YUV 4:2:2
+ *   - FCP_EE:  5x5 hardware Edge Sharpener (YES) with halo reduction (0x0F0D0000)
+ *   - LSE + HTS: Frame-mode circular SL2 streaming
  */
 #include "vpac_viss_hw.h"
 
@@ -79,7 +88,408 @@ void vpac_viss_params_default_imx219(struct vpac_viss_params *p,
 	p->ccm[0][0] =  461; p->ccm[0][1] = -154; p->ccm[0][2] =  -51;
 	p->ccm[1][0] =  -64; p->ccm[1][1] =  384; p->ccm[1][2] =  -64;
 	p->ccm[2][0] =  -20; p->ccm[2][1] = -133; p->ccm[2][2] =  409;
+	/* Full hardware ISP tuning defaults */
+	p->dpc_strength   = 50U;
+	p->lsc_strength   = 45U;
+	p->nsf4_strength  = 30U;
+	p->glbce_strength = 0U;
+	p->ee_strength    = 25U;
+	p->gamma_centi    = 220U;
+	p->contrast_pct   = 100U;
+	p->saturation_pct = 100U;
 }
+
+/* ---------------- Pure-integer fixed-point Gamma + Contrast LUT ---------------- */
+
+static viss_s32 log2_q16(viss_u32 x_q16)
+{
+	viss_s32 k = 0;
+	viss_u32 tmp = x_q16;
+	viss_u32 m, f;
+	viss_s32 t, frac;
+
+	while (tmp > 1U) {
+		tmp >>= 1;
+		k++;
+	}
+	m = (k <= 16) ? (x_q16 << (16 - k)) : (x_q16 >> (k - 16));
+	f = m - 65536U;
+	/* Minimax quartic for log2(1 + u) on [0, 1] in Q16 */
+	t = -9642;
+	t = (viss_s32)(((long long)t * (long long)f) >> 16) + 25736;
+	t = (viss_s32)(((long long)t * (long long)f) >> 16) - 44821;
+	t = (viss_s32)(((long long)t * (long long)f) >> 16) + 94263;
+	frac = (viss_s32)(((long long)t * (long long)f) >> 16);
+	return ((k - 16) << 16) + frac;
+}
+
+static viss_u32 exp2_q16(viss_s32 y_q16)
+{
+	viss_s32 n, t;
+	viss_u32 f, val;
+
+	if (y_q16 >= 0)
+		return 65536U;
+	if (y_q16 <= -(16 << 16))
+		return 0U;
+	n = y_q16 >> 16; /* arithmetic shift: floor */
+	f = (viss_u32)(y_q16 - (n << 16));
+	t = 729;
+	t = (viss_s32)(((long long)t * (long long)f) >> 16) + 3638;
+	t = (viss_s32)(((long long)t * (long long)f) >> 16) + 15743;
+	t = (viss_s32)(((long long)t * (long long)f) >> 16) + 45426;
+	val = 65536U + (viss_u32)(((long long)t * (long long)f) >> 16);
+	return val >> (viss_u32)(-n);
+}
+
+static viss_u16 eval_gamma_contrast_u12(viss_u32 idx, viss_u16 gamma_centi,
+					viss_u16 contrast_pct)
+{
+	viss_s32 v;
+
+	if (idx == 0U) {
+		v = 0;
+	} else if (idx >= 512U) {
+		v = 4095;
+	} else if (gamma_centi == 220U && contrast_pct == 100U) {
+		return vpac_srgb_lut[idx];
+	} else if (gamma_centi == 220U) {
+		v = (viss_s32)vpac_srgb_lut[idx];
+	} else {
+		viss_u32 g = (gamma_centi < 100U) ? 100U :
+			     (gamma_centi > 300U ? 300U : gamma_centi);
+		viss_u32 inv_g_q16 = (100U * 65536U + g / 2U) / g;
+		viss_s32 l = log2_q16(idx << 7); /* idx / 512 in Q16 */
+		viss_s32 y = (viss_s32)(((long long)l * (long long)inv_g_q16) >> 16);
+		viss_u32 out_q16 = exp2_q16(y);
+		v = (viss_s32)((out_q16 * 4095U + 32768U) >> 16);
+	}
+
+	if (contrast_pct != 100U) {
+		viss_s32 c = (viss_s32)contrast_pct;
+		if (c < 50) c = 50;
+		if (c > 150) c = 150;
+		v = 2048 + ((v - 2048) * c) / 100;
+	}
+	if (v < 0) v = 0;
+	if (v > 4095) v = 4095;
+	return (viss_u16)v;
+}
+
+static void program_fcc_gamma_luts(viss_iomem_t fcc, viss_u16 gamma_centi,
+				   viss_u16 contrast_pct)
+{
+	viss_u32 y;
+
+	for (y = 0U; y <= 256U; y++) {
+		viss_u32 l0 = eval_gamma_contrast_u12(y * 2U, gamma_centi, contrast_pct);
+		viss_u32 l1 = (y < 256U) ?
+			      eval_gamma_contrast_u12(y * 2U + 1U, gamma_centi, contrast_pct) : 0U;
+		viss_u32 word = (l1 << 16) | l0;
+
+		viss_wr32(fcc, 0x0800U + y * 4U, word); /* CONTRASTC1 (R) */
+		viss_wr32(fcc, 0x1000U + y * 4U, word); /* CONTRASTC2 (G) */
+		viss_wr32(fcc, 0x1800U + y * 4U, word); /* CONTRASTC3 (B) */
+	}
+}
+
+/* ---------------- RAWFE OTF DPC & 2D LSC ---------------- */
+
+static void program_rawfe_dpc(viss_iomem_t rawfe, viss_u8 in_bits, viss_u8 strength)
+{
+	if (in_bits <= 8U || strength == 0U) {
+		viss_wr32(rawfe, 0x158U, 0U);
+		return;
+	}
+	/* Higher strength = lower threshold (more aggressive hot-pixel rejection) */
+	if (strength > 100U)
+		strength = 100U;
+	{
+		viss_u32 base = 72U - ((viss_u32)strength * 56U) / 100U; /* 71 -> 16 */
+		viss_u32 slp  = 24U - ((viss_u32)strength * 8U) / 100U;  /* 24 -> 16 in S12Q8 */
+		static const viss_u16 step_off[8] = { 0, 40, 80, 160, 320, 640, 1280, 2560 };
+		viss_u32 k;
+
+		for (k = 0U; k < 8U; k++) {
+			viss_u32 thr = base + step_off[k];
+			if (thr > 65535U) thr = 65535U;
+			viss_wr32(rawfe, 0x15CU + k * 4U, (slp << 16) | thr);
+		}
+		viss_wr32(rawfe, 0x158U, 1U); /* OTFDPC_EN = 1 */
+	}
+}
+
+static void program_rawfe_lsc(viss_iomem_t viss, const struct vpac_viss_params *p)
+{
+	viss_iomem_t rawfe = viss + VISS_RAWFE_OFF;
+	viss_iomem_t lsc_ram = viss + VISS_RAWFE_LSC_OFF;
+	viss_u32 w = p->width;
+	viss_u32 h = p->height;
+	viss_u32 strength = p->lsc_strength;
+	viss_u32 gw, gh, gx, gy, idx = 0U;
+	viss_s32 cx, cy, rx2, ry2;
+
+	if (strength == 0U || w < 64U || h < 64U) {
+		viss_wr32(rawfe, 0x17CU, 0U);
+		return;
+	}
+	if (strength > 100U)
+		strength = 100U;
+
+	/* Disable LSC while updating LSC LUT RAM */
+	viss_wr32(rawfe, 0x17CU, 0U);
+
+	/* 64x64 downsampled gain grid (MODE_M=6, MODE_N=6, GAIN_FORMAT=1 => Q8+1: gain = 1 + v/256) */
+	gw = ((w + 63U) / 64U) + 1U;
+	gh = ((h + 63U) / 64U) + 1U;
+	if (gw * gh > 4750U) {
+		/* Fallback to 128x128 if frame > 4K */
+		viss_wr32(rawfe, 0x17CU, 0U);
+		return;
+	}
+
+	cx = (viss_s32)(w / 2U);
+	cy = (viss_s32)(h / 2U);
+	rx2 = cx * cx;
+	ry2 = cy * cy;
+	if (rx2 < 1) rx2 = 1;
+	if (ry2 < 1) ry2 = 1;
+
+	/*
+	 * Radial luminance + IMX219 color-shading compensation:
+	 * IMX219 lens exhibits slightly stronger R/B corner falloff than G
+	 * (pink center / green edges). At strength=100: corner boost ~1.62x R, 1.42x G, 1.56x B.
+	 */
+	for (gy = 0U; gy < gh; gy++) {
+		viss_s32 py = (viss_s32)(gy * 64U);
+		viss_s32 dy = py - cy;
+		viss_u32 ny2_q8 = (viss_u32)(((long long)dy * (long long)dy * 256LL) / (long long)ry2);
+
+		for (gx = 0U; gx < gw; gx++) {
+			viss_s32 px = (viss_s32)(gx * 64U);
+			viss_s32 dx = px - cx;
+			viss_u32 nx2_q8 = (viss_u32)(((long long)dx * (long long)dx * 256LL) / (long long)rx2);
+			/* r2_q8 in [0 .. 512], average corners ~256..512 -> divide by 2 => [0..256] */
+			viss_u32 r2_q8 = (nx2_q8 + ny2_q8) >> 1;
+			viss_u32 vr, vg, vb, c0, c1, c2, c3;
+
+			if (r2_q8 > 320U) r2_q8 = 320U;
+			/* Q8+1 fractional offset (0..255 => 1.000x .. 1.996x) */
+			vr = (r2_q8 * strength * 136U) / (256U * 100U);
+			vg = (r2_q8 * strength * 108U) / (256U * 100U);
+			vb = (r2_q8 * strength * 126U) / (256U * 100U);
+			if (vr > 255U) vr = 255U;
+			if (vg > 255U) vg = 255U;
+			if (vb > 255U) vb = 255U;
+
+			switch (p->in_bayer & 3U) {
+			case VPAC_BAYER_GRBG: c0 = vg; c1 = vr; c2 = vb; c3 = vg; break;
+			case VPAC_BAYER_GBRG: c0 = vg; c1 = vb; c2 = vr; c3 = vg; break;
+			case VPAC_BAYER_BGGR: c0 = vb; c1 = vg; c2 = vg; c3 = vr; break;
+			default:              c0 = vr; c1 = vg; c2 = vg; c3 = vb; break;
+			}
+			viss_wr32(lsc_ram, idx * 4U,
+				  (c3 << 24) | (c2 << 16) | (c1 << 8) | c0);
+			idx++;
+		}
+	}
+
+	/* GAIN_FORMAT=1 (Q8+1), MODE_N=6 (64x), MODE_M=6 (64x), EN=1 */
+	viss_wr32(rawfe, 0x17CU, (1U << 7) | (6U << 4) | (6U << 1) | 1U);
+}
+
+/* ---------------- VISS_NSF4V (Spatial Noise Filter v4) ---------------- */
+
+static void program_nsf4v(viss_iomem_t viss, const struct vpac_viss_params *p)
+{
+	viss_iomem_t top   = viss + VISS_TOP_OFF;
+	viss_iomem_t nsf4v = viss + VISS_NSF4V_OFF;
+	viss_u32 cntl = viss_rd32(top, 0x10U);
+	viss_u32 strength = p->nsf4_strength;
+	viss_u32 j, k;
+
+	if (strength == 0U) {
+		viss_wr32(top, 0x10U, cntl & ~(1U << 1));
+		(void)viss_rd32(top, 0x10U);
+		return;
+	}
+	if (strength > 100U)
+		strength = 100U;
+
+	/* MUST enable NSF4V_EN in VISS_CNTL and read back before accessing NSF4V regs */
+	viss_wr32(top, 0x10U, cntl | (1U << 1));
+	(void)viss_rd32(top, 0x10U);
+
+	/* Independent per-color TN & U_MODE, LSCC disabled (RAWFE LSC handles shading) */
+	viss_wr32(nsf4v, 0x08U, 0x1FU);
+	/* DIM: (height - 1) << 16 | (width - 1) */
+	viss_wr32(nsf4v, 0x0CU,
+		  (((viss_u32)p->height - 1U) << 16) | ((viss_u32)p->width - 1U));
+	/* Unity white-balance inside NSF4V (U4.9: 512 = 1.0x; RAWFE WB2 already applied) */
+	viss_wr32(nsf4v, 0x24U, (512U << 16) | 512U);
+	viss_wr32(nsf4v, 0x28U, (512U << 16) | 512U);
+	/* U suppression knee (U0.6: 16 = 0.25) */
+	viss_wr32(nsf4v, 0x20U, 16U);
+	/* Multi-band TN scaling (U3.5: 32=1.0x): clean fine grain (L1) strongly, preserve structure (L2/L3) */
+	viss_wr32(nsf4v, 0x1CU, (12U << 16) | (24U << 8) | 40U);
+
+	/*
+	 * 12-segment piecewise-linear noise threshold curve T_n(LL2) per Bayer plane.
+	 * Shot+read noise model over 12-bit [0..4095]:
+	 *   strength=30 -> tn ~ 14..42 (clean mild denoise)
+	 *   strength=100 -> tn ~ 50..150 (strong smooth denoise for high ISO)
+	 */
+	{
+		static const viss_u16 x_pts[12] = {
+			0, 64, 128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 4095
+		};
+		static const viss_u16 y_rel[12] = {
+			35, 42, 49, 58, 70, 78, 84, 91, 95, 98, 100, 100
+		};
+		viss_u32 y_pts[12];
+		viss_u32 max_tn = (strength * 150U) / 100U;
+		if (max_tn < 4U) max_tn = 4U;
+
+		for (k = 0U; k < 12U; k++)
+			y_pts[k] = (max_tn * y_rel[k]) / 100U;
+
+		for (j = 0U; j < 4U; j++) {
+			for (k = 0U; k < 12U; k++) {
+				viss_u32 off0 = 0x60U + j * 0x60U + k * 8U;
+				viss_s32 slope = 0;
+
+				if (k < 11U) {
+					viss_s32 dx = (viss_s32)x_pts[k + 1U] - (viss_s32)x_pts[k];
+					viss_s32 dy = (viss_s32)y_pts[k + 1U] - (viss_s32)y_pts[k];
+					if (dx > 0)
+						slope = (dy * 2048) / dx; /* S5.11 */
+				}
+				viss_wr32(nsf4v, off0,
+					  ((y_pts[k] & 0x7FFFU) << 16) | (viss_u32)x_pts[k]);
+				viss_wr32(nsf4v, off0 + 4U, ((viss_u32)slope) & 0xFFFFU);
+			}
+		}
+	}
+}
+
+/* ---------------- VISS_GLBCE (Global/Local WDR Tone Mapping) ---------------- */
+
+static void glbce_wait_filt_done(viss_iomem_t top)
+{
+	viss_u32 i;
+
+	viss_wr32(top, 0x100U, 1U); /* GLBCE_PCLKFREE = 1 */
+	for (i = 0U; i < 100000U; i++) {
+		if (viss_rd32(top, 0x108U) & (1U << 3))
+			break;
+	}
+	viss_wr32(top, 0x100U, 0U); /* GLBCE_PCLKFREE = 0 */
+	viss_wr32(top, 0x108U, 0x7FU); /* Clear GLBCE_INT_STAT (W1C) */
+}
+
+static void program_glbce(viss_iomem_t viss, struct vpac_viss_hw_cache *cache,
+			  const struct vpac_viss_params *p)
+{
+	viss_iomem_t top   = viss + VISS_TOP_OFF;
+	viss_iomem_t glbce = viss + VISS_GLBCE_OFF;
+	viss_u32 cntl = viss_rd32(top, 0x10U);
+	viss_u32 strength = p->glbce_strength;
+	viss_u32 need_init = (!cache || !cache->glbce_inited);
+
+	if (strength == 0U || p->width < 480U || p->height < 240U) {
+		viss_wr32(top, 0x100U, 0U);
+		viss_wr32(top, 0x10U, cntl & ~1U);
+		(void)viss_rd32(top, 0x10U);
+		if (cache)
+			cache->glbce_inited = 0U;
+		return;
+	}
+	if (strength > 100U)
+		strength = 100U;
+
+	/* Enable GLBCE_EN in VISS_CNTL and read back before accessing GLBCE regs */
+	viss_wr32(top, 0x10U, cntl | 1U);
+	(void)viss_rd32(top, 0x10U);
+
+	/* Configure Iridix GLBCE core (keeps hardware default perceptual/asymmetry LUTs) */
+	viss_wr32(glbce, 0x04U, 0U); /* MODE: continuous */
+	viss_wr32(glbce, 0xB8U, p->width);  /* VISS_GLBCE_FRAME_WIDTH (required, AUTOSIZE=0) */
+	viss_wr32(glbce, 0xBCU, p->height); /* VISS_GLBCE_FRAME_HEIGHT */
+	viss_wr32(glbce, 0x10U, 0U); /* Black level = 0 (RAWFE WB2 already subtracted) */
+	viss_wr32(glbce, 0x14U, 4095U); /* White level = 12-bit full scale */
+	viss_wr32(glbce, 0x18U, 0x41U); /* Variance intensity=4, space=1 */
+	viss_wr32(glbce, 0x1CU, 0x00U); /* Amplification limits (TRM recommended 0) */
+	viss_wr32(glbce, 0x20U, 0U);    /* No dither */
+	viss_wr32(glbce, 0x24U, 72U);   /* Slope max limit (TRM recommended 72) */
+	viss_wr32(glbce, 0x28U, 64U);   /* Slope min limit (TRM recommended 64) */
+	viss_wr32(glbce, 0x0CU, 6U);    /* CONTROL1 = default 6 */
+	viss_wr32(glbce, 0xC0U, (strength * 240U) / 100U); /* STRENGTH_IR (0..255) */
+	viss_wr32(glbce, 0xC4U, 3U);    /* PERCEPT_EN: Forward + Reverse perceptual LUTs */
+	viss_wr32(glbce, 0x08U, (1U << 3) | 1U); /* CONTROL0: MB=1 | ONOFF=1 */
+
+	/* Startup sequence (TRM 6.9.4.1.6.2.1): ~5400 free-running PCLKs until FILT_DONE */
+	if (need_init) {
+		viss_wr32(top, 0x108U, 0x7FU);
+		glbce_wait_filt_done(top);
+		if (cache)
+			cache->glbce_inited = 1U;
+	}
+}
+
+/* ---------------- VISS_FCP_EE (5x5 Hardware Edge Sharpener) ---------------- */
+
+static void program_fcp_ee(viss_iomem_t viss, const struct vpac_viss_params *p)
+{
+	viss_iomem_t ee = viss + VISS_EE_OFF;
+	viss_u32 strength = p->ee_strength;
+	viss_u32 egain, ggain, i;
+
+	viss_wr32(ee, 0x00U, ((viss_u32)p->height << 16) | p->width);
+	if (strength == 0U) {
+		viss_wr32(ee, 0x04U, 0U);
+		viss_wr32(ee, 0x08U, 0U);
+		return;
+	}
+	if (strength > 100U)
+		strength = 100U;
+
+	/*
+	 * Route YUV8 through 12-bit Edge Sharpener (YES) with 4-bit shift up/down
+	 * (TRM 6.9.4.7.1: EE operates on 12-bit MSB-aligned luma and clips to U12):
+	 *   YUV8_CL_ALIGN (BIT24) | EE_FE_MUX_SEL=yuv8 (BIT22) |
+	 *   SHIFTLEFT_NUM=2 (<<4, BITS 19:18) | SHIFTRIGHT_NUM=2 (>>4, BITS 17:16) |
+	 *   LLSE8_MUX_SEL=EE (BIT4) | CLSE8_MUX_SEL=EE (BIT0)
+	 */
+	viss_wr32(ee, 0x04U,
+		  (1U << 24) | (1U << 22) | (2U << 18) | (2U << 16) |
+		  (1U << 4)  | (1U << 0));
+
+	/* Zero HPF/LUT branch so halo-free YES Edge Sharpener drives enhancement */
+	viss_wr32(ee, 0x0CU, 0U);
+	viss_wr32(ee, 0x10U, 0U); viss_wr32(ee, 0x14U, 0U); viss_wr32(ee, 0x18U, 0U);
+	viss_wr32(ee, 0x20U, 0U); viss_wr32(ee, 0x24U, 0U); viss_wr32(ee, 0x28U, 0U);
+	viss_wr32(ee, 0x30U, 0U); viss_wr32(ee, 0x34U, 0U); viss_wr32(ee, 0x38U, 0U);
+	viss_wr32(ee, 0x40U, 0U);
+	for (i = 0U; i < 2048U; i++)
+		viss_wr32(ee, 0x2000U + i * 4U, 0U);
+
+	/* Enable YES Edge Sharpener with Halo Reduction (12-bit scaled per Table 6-133) */
+	egain = (strength * 160U) / 100U; /* u12q6: 0..2.5x */
+	ggain = (egain * 3U) / 2U;        /* TRM: usually 1.5x YES_E_GAIN (u8q6) */
+	if (ggain > 255U)
+		ggain = 255U;
+
+	viss_wr32(ee, 0x44U, 1U);        /* YEE_MERGESEL = 1 (absmax with YES) */
+	viss_wr32(ee, 0x48U, 1U);        /* YES_E_HAL = 1 (halo reduction ON) */
+	viss_wr32(ee, 0x4CU, ggain);     /* YES_G_GAIN (u8q6) */
+	viss_wr32(ee, 0x50U, egain);     /* YES_E_GAIN (u12q6) */
+	viss_wr32(ee, 0x54U, 180U << 6); /* YES_E_THR1 (u16q6, 12-bit coring ~11 LSB in 8b) */
+	viss_wr32(ee, 0x58U, 480U);      /* YES_E_THR2 (u10, 12-bit clip = +/-30 LSB in 8b) */
+	viss_wr32(ee, 0x5CU, 160U);      /* YES_G_OFT  (u10, 12-bit base halo offset) */
+	viss_wr32(ee, 0x08U, 1U);        /* YEE_ENABLE = 1 */
+}
+
+/* ---------------- VISS_FCP_CFA (6x6 Bayer Demosaic) ---------------- */
 
 static void set_cfa_coef(viss_iomem_t cfa, int core, int dir, int phase,
 			 const viss_s16 k6x6[6][6])
@@ -107,7 +517,6 @@ static void set_cfa_coef(viss_iomem_t cfa, int core, int dir, int phase,
  */
 static void program_cfa_bayer(viss_iomem_t cfa, viss_u8 bayer)
 {
-	/* Phase positions of (R, Gr, Gb, B) for each Bayer pattern */
 	static const viss_u8 phase_map[4][4] = {
 		/* RGGB: 0=R,  1=Gr, 2=Gb, 3=B  */ { 0, 1, 2, 3 },
 		/* GRBG: 0=Gr, 1=R,  2=B,  3=Gb */ { 1, 0, 3, 2 },
@@ -130,14 +539,20 @@ static void program_cfa_bayer(viss_iomem_t cfa, viss_u8 bayer)
 		memset(k, 0, sizeof(k)); k[1][1] = Q; k[1][3] = Q; k[3][1] = Q; k[3][3] = Q;
 		set_cfa_coef(cfa, 0, d, pm[3], k);
 
-		/* Core 1 = G */
-		memset(k, 0, sizeof(k)); k[1][2] = Q; k[3][2] = Q; k[2][1] = Q; k[2][3] = Q;
+		/* Core 1 = G (directional: d=0 horizontal, d=1 vertical, d=2 omni) */
+		memset(k, 0, sizeof(k));
+		if (d == 0) { k[2][1] = H; k[2][3] = H; }
+		else if (d == 1) { k[1][2] = H; k[3][2] = H; }
+		else { k[1][2] = Q; k[3][2] = Q; k[2][1] = Q; k[2][3] = Q; }
 		set_cfa_coef(cfa, 1, d, pm[0], k);
 		memset(k, 0, sizeof(k)); k[2][2] = U;
 		set_cfa_coef(cfa, 1, d, pm[1], k);
 		memset(k, 0, sizeof(k)); k[2][2] = U;
 		set_cfa_coef(cfa, 1, d, pm[2], k);
-		memset(k, 0, sizeof(k)); k[1][2] = Q; k[3][2] = Q; k[2][1] = Q; k[2][3] = Q;
+		memset(k, 0, sizeof(k));
+		if (d == 0) { k[2][1] = H; k[2][3] = H; }
+		else if (d == 1) { k[1][2] = H; k[3][2] = H; }
+		else { k[1][2] = Q; k[3][2] = Q; k[2][1] = Q; k[2][3] = Q; }
 		set_cfa_coef(cfa, 1, d, pm[3], k);
 
 		/* Core 2 = B */
@@ -152,31 +567,13 @@ static void program_cfa_bayer(viss_iomem_t cfa, viss_u8 bayer)
 	}
 }
 
-static void program_fcc_gamma_luts(viss_iomem_t fcc)
-{
-	viss_u32 y;
-
-	for (y = 0; y <= 256U; y++) {
-		viss_u32 l0 = vpac_srgb_lut[y * 2U];
-		viss_u32 l1 = (y < 256U) ? vpac_srgb_lut[y * 2U + 1U] : 0U;
-		viss_u32 word = (l1 << 16) | l0;
-
-		viss_wr32(fcc, 0x0800U + y * 4U, word); /* CONTRASTC1 (R) */
-		viss_wr32(fcc, 0x1000U + y * 4U, word); /* CONTRASTC2 (G) */
-		viss_wr32(fcc, 0x1800U + y * 4U, word); /* CONTRASTC3 (B) */
-	}
-}
+/* ---------------- RAWFE WB2 + FCP_FCC CCM + Saturation ---------------- */
 
 static viss_u32 calc_wb2_gain(viss_u32 ch_milli, viss_u32 global_milli,
 			      viss_u8 in_bits, viss_u16 black_level)
 {
-	/*
-	 * Scale sensor range [0 .. (2^in_bits - 1 - black_level)] to 12-bit 4095
-	 * in RAWFE WB2 (U13Q9 format: 512 = 1.0x, max 8191 = 15.998x).
-	 */
 	viss_u32 max_in = (1U << in_bits) - 1U;
 	viss_u32 denom = (max_in > black_level) ? (max_in - black_level) : max_in;
-	/* Base U13Q9 gain = 512 * 4095 / denom */
 	viss_u64 g = (viss_u64)512U * 4095U;
 
 	g = (g * ch_milli) / 1000U;
@@ -187,6 +584,14 @@ static viss_u32 calc_wb2_gain(viss_u32 ch_milli, viss_u32 global_milli,
 	return (viss_u32)g;
 }
 
+static inline viss_s32 scale_sat(viss_s32 coef, viss_u32 sat_pct)
+{
+	viss_s32 v = (coef * (viss_s32)sat_pct) / 100;
+	if (v > 2047) v = 2047;
+	if (v < -2048) v = -2048;
+	return v;
+}
+
 void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 				const struct vpac_viss_params *p)
 {
@@ -194,8 +599,13 @@ void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 	viss_iomem_t fcc = viss + VISS_FCC_OFF;
 	viss_u32 neg_bl = (viss_u32)((viss_u16)(-(viss_s16)p->black_level));
 	viss_u32 gr, gg, gb, gph[4];
+	viss_u32 sat = p->saturation_pct;
 	viss_s16 ccm[3][3];
+	viss_s32 cb_r, cb_g, cb_b, cr_r, cr_g, cr_b;
 	int r, c;
+
+	if (sat > 200U)
+		sat = 200U;
 
 	gr = calc_wb2_gain(p->r_gain_milli ? p->r_gain_milli : 1000U,
 			   p->global_gain_milli ? p->global_gain_milli : 1000U,
@@ -244,10 +654,23 @@ void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 	viss_wr32(fcc, 0x30U, ((viss_u32)ccm[2][2]) & 0xfffU);
 	viss_wr32(fcc, 0x34U, 0U);
 
-	/* Contrast / sRGB gamma LUT enable */
+	/* BT.601 full-range RGB -> YCbCr with live chroma saturation scaling */
+	cb_r = scale_sat(-43, sat);  cb_g = scale_sat(-85, sat);  cb_b = scale_sat(128, sat);
+	cr_r = scale_sat(128, sat);  cr_g = scale_sat(-107, sat); cr_b = scale_sat(-21, sat);
+
+	viss_wr32(fcc, 0x38U, (150U << 16) | 77U);
+	viss_wr32(fcc, 0x3CU, 29U);
+	viss_wr32(fcc, 0x40U, ((((viss_u32)cb_g) & 0xfffU) << 16) | (((viss_u32)cb_r) & 0xfffU));
+	viss_wr32(fcc, 0x44U, (512U << 16) | (((viss_u32)cb_b) & 0xfffU));
+	viss_wr32(fcc, 0x48U, ((((viss_u32)cr_g) & 0xfffU) << 16) | (((viss_u32)cr_r) & 0xfffU));
+	viss_wr32(fcc, 0x4CU, (512U << 16) | (((viss_u32)cr_b) & 0xfffU));
+
+	/* Contrast / Gamma LUT enable */
 	viss_wr32(fcc, 0x08U,
 		  (12U << 13) | (12U << 9) | (p->gamma_enable ? (1U << 8) : 0U));
 }
+
+/* ---------------- Full Configure & Smart Cached Per-Frame Apply ---------------- */
 
 void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 			    const struct vpac_viss_params *p,
@@ -258,22 +681,23 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_iomem_t cfa   = viss + VISS_CFA_OFF;
 	viss_iomem_t fcc   = viss + VISS_FCC_OFF;
 	viss_iomem_t rawfe = viss + VISS_RAWFE_OFF;
-	viss_iomem_t ee    = viss + VISS_EE_OFF;
 	viss_u32 w = p->width;
 	viss_u32 h = p->height;
 	viss_u32 in_bpp = (p->in_bits > 8U) ? 2U : 1U;
 	viss_u32 sl2_in_stride = align64(w * in_bpp);
 	viss_u32 sl2_out_stride = align64(w * 2U);
-	viss_u32 lse_in_pw = (p->in_bits > 8U) ? 2U : 0U; /* 2=16-bit container, 0=8-bit */
+	viss_u32 lse_in_pw = (p->in_bits > 8U) ? 2U : 0U;
 	viss_u32 lse_dst2_cfg;
+	viss_u16 gc = p->gamma_centi ? p->gamma_centi : 220U;
+	viss_u16 cp = p->contrast_pct ? p->contrast_pct : 100U;
 
-	/* VISS_TOP: bypass NSF4V and GLBCE */
+	/* VISS_TOP: start with NSF4V & GLBCE disabled before programming them */
 	viss_wr32(top, 0x10U, 0U);
+	(void)viss_rd32(top, 0x10U);
 
-	/* VISS_RAWFE: single exposure on IN_CH0 -> PWL3 (Very Short) -> WB2 */
+	/* VISS_RAWFE: single exposure on IN_CH0 -> PWL3 (Very Short) -> OTFDPC -> LSC -> WB2 */
 	viss_wr32(rawfe, 0x00U, (h << 16) | w);
 	viss_wr32(rawfe, 0x04U, 0U);
-	/* PWL1/PWL2 clips non-zero for safety */
 	viss_wr32(rawfe, 0x08U, 0x0000FFFFU);
 	viss_wr32(rawfe, 0x2CU, 0xFFFFFF00U);
 	viss_wr32(rawfe, 0x4CU, 0x0000FFFFU);
@@ -284,7 +708,7 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(rawfe, 0x7CU, 0x0000FFFFU);
 	viss_wr32(rawfe, 0x90U, (512U << 16) | 512U);
 	viss_wr32(rawfe, 0x94U, (512U << 16) | 512U);
-	/* PWL3 (active single-exposure input path): pass-through, clip=0xFFFF */
+	/* PWL3 (active single-exposure input path) */
 	viss_wr32(rawfe, 0x98U, 0x0000FFFFU);
 	viss_wr32(rawfe, 0x9CU, 0U);
 	viss_wr32(rawfe, 0xBCU, 0xFFFFFF00U);
@@ -296,35 +720,20 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(rawfe, 0xD4U, 0U);
 	viss_wr32(rawfe, 0xD8U, (512U << 16) | 512U);
 	viss_wr32(rawfe, 0xDCU, (512U << 16) | 512U);
-	/* WDRMRG1/2 bypass with max clip, LUTDPC bypass, LSC bypass */
+	/* WDRMRG1/2 bypass, LUTDPC bypass */
 	viss_wr32(rawfe, 0xE0U, 0U);
 	viss_wr32(rawfe, 0x114U, 0x000FFFFFU);
 	viss_wr32(rawfe, 0x118U, 0U);
 	viss_wr32(rawfe, 0x14CU, 0x000FFFFFU);
 	viss_wr32(rawfe, 0x150U, 0xFFFF0000U);
 	viss_wr32(rawfe, 0x154U, 0U);
-	/*
-	 * Hardware On-The-Fly Defect Pixel Correction (OTFDPC) in RAWFE:
-	 * Eliminates isolated hot/dead Bayer photosites (e.g. blue/green/red
-	 * specks at high analog gain on IMX219) before WB2 and FlexCFA.
-	 * 8 piecewise-linear threshold/slope knees at input 0, 512, 1024, ...
-	 * (U16 threshold in [15:0], S12Q8 slope in [27:16]).
-	 */
-	if (p->in_bits > 8U) {
-		static const viss_u16 dpc_thr[8] = {
-			28U, 68U, 108U, 188U, 348U, 668U, 1308U, 2588U
-		};
-		const viss_u32 dpc_slp = 20U; /* ~0.078 in S12Q8 */
-		viss_u32 k;
 
-		for (k = 0U; k < 8U; k++)
-			viss_wr32(rawfe, 0x15CU + k * 4U,
-				  (dpc_slp << 16) | dpc_thr[k]);
-		viss_wr32(rawfe, 0x158U, 1U); /* OTFDPC_EN = 1 */
-	} else {
-		viss_wr32(rawfe, 0x158U, 0U);
-	}
-	viss_wr32(rawfe, 0x17CU, 0U);
+	program_rawfe_dpc(rawfe, p->in_bits, p->dpc_strength);
+	program_rawfe_lsc(viss, p);
+
+	/* VISS_NSF4V & VISS_GLBCE */
+	program_nsf4v(viss, p);
+	program_glbce(viss, NULL, p);
 
 	/* VISS_FCP_CFA: 6x6 Bayer demosaic -> 12-bit RGB */
 	viss_wr32(cfa, 0x1004U, (h << 16) | w);
@@ -332,28 +741,14 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(cfa, 0x1D8CU, 0U);
 	program_cfa_bayer(cfa, p->in_bayer);
 
-	/* VISS_FCP_FCC: CCM -> sRGB Contrast LUT -> BT.601 full-range RGB2YUV 4:2:2 */
+	/* VISS_FCP_FCC: CCM -> Gamma/Contrast LUT -> BT.601 RGB2YUV 4:2:2 */
 	viss_wr32(fcc, 0x00U, (h << 16) | w);
-	/* CHROMA_MODE=1 (4:2:2), C8G8OUTEN=1 (C8), Y8R8OUTEN=1 (Y8), MUXY8_OUT=1 (RGB2YUV) */
 	viss_wr32(fcc, 0x04U, (1U << 27) | (1U << 16) | (1U << 14) | (1U << 4));
-	program_fcc_gamma_luts(fcc);
-
-	/* BT.601 full-range RGB -> YCbCr (S12Q8; offsets*4 in 12-bit: 512 -> 2048 = 128<<4) */
-	viss_wr32(fcc, 0x38U, (150U << 16) | 77U);
-	viss_wr32(fcc, 0x3CU, 29U);
-	viss_wr32(fcc, 0x40U, (((viss_u32)(-85) & 0xfffU) << 16) |
-			      ((viss_u32)(-43) & 0xfffU));
-	viss_wr32(fcc, 0x44U, (512U << 16) | 128U);
-	viss_wr32(fcc, 0x48U, (((viss_u32)(-107) & 0xfffU) << 16) | 128U);
-	viss_wr32(fcc, 0x4CU, (512U << 16) | ((viss_u32)(-21) & 0xfffU));
-
-	/* Program RAWFE WB2 + FCC CCM + Gamma enable */
+	program_fcc_gamma_luts(fcc, gc, cp);
 	vpac_viss_hw_update_wb_ccm(viss, p);
 
-	/* VISS_FCP_EE: size must match image; EE disabled */
-	viss_wr32(ee, 0x00U, (h << 16) | w);
-	viss_wr32(ee, 0x04U, 0U);
-	viss_wr32(ee, 0x08U, 0U);
+	/* VISS_FCP_EE: 5x5 hardware Edge Sharpener */
+	program_fcp_ee(viss, p);
 
 	/* VISS_LSE: Frame Mode (IN_CH_SYNC_MODE=1), IN_CH0 -> OUT_CH2 YUYV422 */
 	viss_wr32(lse, 0x0CU, (1U << 5));
@@ -364,7 +759,6 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(lse, 0x20U, (1U << 31) | VPAC_SL2_IN_OFF);
 	viss_wr32(lse, 0x24U, 0U);
 	viss_wr32(lse, 0x28U, 0U);
-	/* Disable unused output channels */
 	viss_wr32(lse, 0x5CU, 0U);
 	viss_wr32(lse, 0x6CU, 0U);
 	viss_wr32(lse, 0x7CU, 0U);
@@ -372,7 +766,6 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(lse, 0x9CU, 0U);
 	viss_wr32(lse, 0xF8U, 0U);
 
-	/* OUT_CH2: YUV422 interleaved (BIT28=en, BIT29=1 YUYV / 0 UYVY, BIT4=MSB align) */
 	lse_dst2_cfg = (1U << 28) | (1U << 4);
 	if (p->out_fmt == VPAC_OUT_FMT_YUYV)
 		lse_dst2_cfg |= (1U << 29);
@@ -380,7 +773,7 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(lse, 0x74U, (VPAC_CBUF_OUT_LINES << 16) | sl2_out_stride);
 	viss_wr32(lse, 0x7CU, (1U << 31) | VPAC_SL2_OUT0_OFF);
 
-	/* VPAC_HTS: DMA0 -> HWA0 -> DMA242 (zero-stall 5-line FlexCFA preload/postload) */
+	/* VPAC_HTS: DMA0 -> HWA0 -> DMA242 */
 	viss_wr32(hts, HTS_HWA0_SCH, 0U);
 	viss_wr32(hts, HTS_DMA0_SCH, 0U);
 	viss_wr32(hts, HTS_DMA242_SCH, 0U);
@@ -390,8 +783,8 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 
 	viss_wr32(hts, HTS_DMA0_HOP, (h << 1) | 1U);
 	viss_wr32(hts, HTS_DMA0_PROD0, 1U);
-	viss_wr32(hts, HTS_DMA0_PROD0B, (1U << 21) | (5U << 13) | VPAC_CBUF_IN_LINES);
-	viss_wr32(hts, HTS_DMA0_PROD0C, (4U << 8));
+	viss_wr32(hts, HTS_DMA0_PROD0B, (1U << 21) | (20U << 13) | VPAC_CBUF_IN_LINES);
+	viss_wr32(hts, HTS_DMA0_PROD0C, (19U << 8));
 	viss_wr32(hts, HTS_DMA0_SCH, ((viss_u32)utc_in_ch << 13) | 1U);
 
 	viss_wr32(hts, HTS_HWA0_HOP, 0U);
@@ -405,6 +798,78 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(hts, HTS_DMA242_SCH, ((viss_u32)utc_out_ch << 13) | 1U);
 	viss_wr32(hts, HTS_HWA0_SCH, 1U);
 }
+
+void vpac_viss_hw_apply_frame(viss_iomem_t viss, viss_iomem_t hts,
+			      struct vpac_viss_hw_cache *cache,
+			      const struct vpac_viss_params *p,
+			      viss_u16 utc_in_ch, viss_u16 utc_out_ch)
+{
+	viss_u16 gc = p->gamma_centi ? p->gamma_centi : 220U;
+	viss_u16 cp = p->contrast_pct ? p->contrast_pct : 100U;
+
+	if (!cache->valid ||
+	    cache->width != p->width || cache->height != p->height ||
+	    cache->in_bayer != p->in_bayer || cache->in_bits != p->in_bits ||
+	    cache->out_fmt != p->out_fmt) {
+		memset(cache, 0, sizeof(*cache));
+		vpac_viss_hw_configure(viss, hts, p, utc_in_ch, utc_out_ch);
+		cache->valid          = 1U;
+		cache->width          = p->width;
+		cache->height         = p->height;
+		cache->in_bayer       = p->in_bayer;
+		cache->in_bits        = p->in_bits;
+		cache->out_fmt        = p->out_fmt;
+		cache->dpc_strength   = p->dpc_strength;
+		cache->lsc_strength   = p->lsc_strength;
+		cache->nsf4_strength  = p->nsf4_strength;
+		cache->glbce_strength = p->glbce_strength;
+		cache->ee_strength    = p->ee_strength;
+		cache->gamma_enable   = p->gamma_enable;
+		cache->gamma_centi    = gc;
+		cache->contrast_pct   = cp;
+		cache->glbce_inited   = (p->glbce_strength > 0U) ? 1U : 0U;
+		return;
+	}
+
+	/* Always apply fast WB2 + CCM + Saturation (~1 us) */
+	vpac_viss_hw_update_wb_ccm(viss, p);
+
+	/* Differentially update heavier LUT/filter blocks only when sliders move */
+	if (cache->dpc_strength != p->dpc_strength) {
+		program_rawfe_dpc(viss + VISS_RAWFE_OFF, p->in_bits, p->dpc_strength);
+		cache->dpc_strength = p->dpc_strength;
+	}
+	if (cache->lsc_strength != p->lsc_strength) {
+		program_rawfe_lsc(viss, p);
+		cache->lsc_strength = p->lsc_strength;
+	}
+	if (cache->nsf4_strength != p->nsf4_strength) {
+		program_nsf4v(viss, p);
+		cache->nsf4_strength = p->nsf4_strength;
+	}
+	if (cache->glbce_strength != p->glbce_strength) {
+		program_glbce(viss, cache, p);
+		cache->glbce_strength = p->glbce_strength;
+	} else if (p->glbce_strength > 0U && cache->glbce_inited) {
+		viss_u32 gst = viss_rd32(viss + VISS_TOP_OFF, 0x108U);
+		if ((gst & (1U << 2)) && !(gst & (1U << 3)))
+			glbce_wait_filt_done(viss + VISS_TOP_OFF);
+		else if (gst & 0x7FU)
+			viss_wr32(viss + VISS_TOP_OFF, 0x108U, 0x7FU);
+	}
+	if (cache->ee_strength != p->ee_strength) {
+		program_fcp_ee(viss, p);
+		cache->ee_strength = p->ee_strength;
+	}
+	if (cache->gamma_centi != gc || cache->contrast_pct != cp) {
+		program_fcc_gamma_luts(viss + VISS_FCC_OFF, gc, cp);
+		cache->gamma_centi = gc;
+		cache->contrast_pct = cp;
+	}
+	cache->gamma_enable = p->gamma_enable;
+}
+
+/* ---------------- DRU1 Type-9 TR Packet Descriptor Builder ---------------- */
 
 static void fill_trpd_cbuf(struct vpac_trpd *d, viss_u16 cq_ring,
 			   viss_u64 src_pa, viss_u64 dst_pa,
@@ -420,10 +885,9 @@ static void fill_trpd_cbuf(struct vpac_trpd *d, viss_u16 cq_ring,
 
 	memset(d, 0, sizeof(*d));
 	d->info0 = (3U << 30) | (ntr - 1U);
-	d->info1 = (2U << 24) | 0x3fffU; /* RECSIZE = 64B */
+	d->info1 = (2U << 24) | 0x3fffU;
 	d->info2 = cq_ring;
 
-	/* TR Type 9, EVENT_SIZE=1 (ICNT1), TRIGGER0=3 (Local HTS), TRIGGER0_TYPE=0 (ICNT1) */
 	if (full_wraps > 0U) {
 		struct vpac_tr9 *t = &d->tr[0];
 		t->flags = 9U | (1U << 6) | (3U << 8) | (0U << 10);

@@ -56,15 +56,20 @@ Both drivers share `drivers/vpac_viss/vpac_viss_hw.{h,c}` verbatim:
 IMX219 CSI0 (/dev/video0, RG10 1640x1232)
    │  Zero-copy V4L2 DMABUF (VIDIOC_EXPBUF -> V4L2_MEMORY_DMABUF)
    ▼
-VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> SL2 8-line circular buffer)
-   │  HTS DMA0 -> HWA0 (5-line preload / 4-line postload for FlexCFA)
+VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> SL2 28-line circular buffer)
+   │  HTS DMA0 -> HWA0 (20-line preload / 19-line postload for full 15-line VISS pipe)
    ▼
-VISS0 Pipeline:
-   RAWFE (IN_CH0 -> PWL3 single-exp -> Black-Level -64 + WB2 U13Q9 10->12b + AWB)
-     -> FlexCFA (6x6 sliding window S9Q8 Bayer -> 12-bit RGB)
-     -> FlexCC  (3x3 IMX219 D65 CCM S12Q8 -> 513-entry 12-bit sRGB LUT -> BT.601 RGB2YUV 4:2:2)
-     -> LSE     (IN_CH_SYNC_MODE=1 Frame Mode, OUT_CH2 YUYV422 MSB-aligned)
-   │  HTS HWA0_PROD2 -> DMA242 (4-line circular SL2 buffer)
+VISS0 Full Hardware Pipeline (~3.24 ms total @ 1640x1232):
+   1. RAWFE OTFDPC  (0x0F0A0158..0178, tunable hot/dead pixel removal 0..100)
+   2. RAWFE 2D LSC  (0x0F0A017C + 0x0F0A8000, 64x64 Q8+1 radial + R/B color-shading mesh 0..100)
+   3. RAWFE WB2     (Black-Level 0..128 + U13Q9 10->12b + live AWB/manual R/B gain)
+   4. VISS NSF4V    (0x0F0C0000, 3-level multi-band wavelet spatial denoiser 0..100)
+   5. VISS GLBCE    (0x0F083800, Iridix local WDR tone mapping + perceptual LUTs 0..100)
+   6. FCP FlexCFA   (0x0F088000, directional 6x6 S9Q8 Bayer -> 12-bit RGB)
+   7. FCP FlexCC    (0x0F090000, 3x3 D65 CCM + dynamic 513-pt Gamma/Contrast LUT + BT.601 RGB2YUV w/ Saturation 0..200%)
+   8. FCP EE (YES)  (0x0F0D0000, 12-bit MSB-aligned 5x5 halo-free edge sharpener 0..100)
+   9. VISS LSE      (IN_CH_SYNC_MODE=1 Frame Mode, OUT_CH2 YUYV422 MSB-aligned)
+   │  HTS HWA0_PROD2 -> DMA242 (8-line circular SL2 buffer)
    ▼
 VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> DDR YUYV 1640x1232)
 ```
@@ -73,8 +78,10 @@ Key J721E hardware quirks discovered and verified on live silicon:
 1. **External UTC (`VPAC_TC1`) PSI-L Activation:** `TISCI_MSG_RM_PSIL_PAIR` is *not* used for External UTC channels (returns `-EINVAL`). Instead, configure `DRU1_CHNRT_CFG(j) = BIT_ULL(19)` (`OWNER = PSI-L`), configure `TX_ECHAN` (`3RDP_PBRR`, `fetch_size=16`, `credit=3`, `burst=128B`), and write `BIT(31)` to `PSILCFG_REG_ENABLE (0x0002)` and `PSILCFG_REG_RT_ENABLE (0x0408)` on PSI-L thread `0x4840 + utc_ch` via `TISCI_MSG_RM_PSIL_WRITE (0x1283)`. Teardown uses `PSILCFG_REG_ENABLE = BIT(30)` (`TEARDOWN`) followed by polling `DRU1_CHRT_CTL(j)` bit 31 clear.
 2. **DRU1 TR Capabilities:** `VPAC0_DRU1` supports **TR Types 8, 9, 10, 11 only** (not Type 15). Type 9 3D TRs (`icnt0=line_bytes, icnt1=cbuf_lines, icnt2=H/cbuf_lines`, `ddim2=0`) provide circular SL2 line-buffer wrapping without power-of-2 address restrictions.
 3. **RAWFE Single-Exposure Path & Clip Defaults:** Single-exposure input on `IN_CH0` traverses `PWL3` (Very Short) when `WDRMRG1/2` are bypassed. All RAWFE `MASK`, `CLIP`, and `WB2_GAIN` registers reset to `0` and must be explicitly programmed.
-4. **LSE Frame Mode + YUYV Alignment:** Setting `LSE.CFG_LSE = BIT(5)` (`IN_CH_SYNC_MODE=1`) paired with HTS `DMA0` (`threshold=5, postload=4`) avoids deadlocking FlexCFA's 6-line vertical window. FlexCC outputs 8-bit data in MSBs `[11:4]` of the 12-bit internal bus, requiring `LSE_DST2_CFG = BIT(29) | BIT(28) | BIT(4)` (`YUYV | YUV422_OUT_EN | PIX_FMT_ALIGN`).
-5. **Cortex-R5F ATCM Boot & MPU:** On ARMv7-R reset, `0xA0000000..0xBFFFFFFF` defaults to Execute-Never (XN). `firmware/vpac_viss_r5f/start.S` configures MPU regions in ATCM (`0x00000000`) before jumping to DDR (`0xA2200000`), mapping `0xA2000000` (1 MB SHM + UDMA rings) Normal Non-Cacheable and `0x0F000000`/`0x30000000` Strongly-Ordered.
+4. **LSE Frame Mode + 28-Line SL2 Ring Buffer:** Setting `LSE.CFG_LSE = BIT(5)` (`IN_CH_SYNC_MODE=1`) with **28-line SL2 input circular buffer** (`HTS DMA0 threshold=20, postload=19`) and **8-line output buffer** gives full vertical latency headroom for the combined RAWFE (2L) + NSF4V (7L) + GLBCE (1L) + CFA (3L) + EE (2L) pipeline (~15 lines total), eliminating any `DMA0`/`LSE_IN0` mid-line race.
+5. **GLBCE Frame Sizing & Inter-Frame Filtering:** `VISS_GLBCE` has read-only `AUTOSIZE=0`, so `VISS_GLBCE_FRAME_WIDTH (0xB8)` and `VISS_GLBCE_FRAME_HEIGHT (0xBC)` must be written (reset = `0`), Iridix strength is at `VISS_GLBCE_STRENGTH_IR (0xC0)` (keeping `CONTROL1=6`), `PERCEPT_EN (0xC4) = 3` enables linear↔perceptual mapping, and `VISS_GLBCECONFIG.GLBCE_PCLKFREE` must be pulsed until `FILT_DONE` (`VISS_GLBCE_INT_STAT BIT(3)`) at startup and between M2M frames.
+6. **FCP EE 12-bit Shift Alignment:** `FCP_EE` operates internally on 12-bit MSB-aligned luma (`CLIP U12`), so `EE_CFG_1` must set `SHIFTLEFT_NUM=2 (<<4)` and `SHIFTRIGHT_NUM=2 (>>4)` for 8-bit `yuv8` streams and zero all 2048 words of `EELUT_RAM (0x2000..0x3FFC)` when driving halo-free `YES` sharpening.
+7. **Cortex-R5F ATCM Boot & MPU:** On ARMv7-R reset, `0xA0000000..0xBFFFFFFF` defaults to Execute-Never (XN). `firmware/vpac_viss_r5f/start.S` configures MPU regions in ATCM (`0x00000000`) before jumping to DDR (`0xA2200000`), mapping `0xA2000000` (1 MB SHM + UDMA rings) Normal Non-Cacheable and `0x0F000000`/`0x30000000` Strongly-Ordered.
 
 ---
 
@@ -125,15 +132,23 @@ Open `http://192.168.12.135:8080/` and toggle **"Hardware VPAC ISP"** in the CSI
 
 ---
 
-## 5. Camera ISP Tuning Pipeline (Mapping TI DCC to `vpac_viss_hw.c`)
+## 5. Live Hardware ISP Controls (V4L2 M2M & Web Frontend)
 
-TI's official Vision Apps tuning tool (DCC — Dynamic Camera Configuration) simply populates the exact same VISS0 hardware registers our `drivers/vpac_viss/vpac_viss_hw.c` programs. Tuning a new sensor/lens (like IMX219) follows a standard 7-step hardware calibration order:
+All 8 VPAC0/VISS0 hardware ISP stages are now live on silicon and exposed as **13 real-time V4L2 controls** in both Option 1 (`ti_vpac_viss.ko`) and Option 2 (`ti_vpac_viss_r5f.ko`), with live sliders and one-click presets (`Balanced`, `Low-Light WDR`, `Filters Off`) in `http://192.168.12.135:8080/`:
 
-1. **Black Level (`RAWFE WB2_OFFSET`)** — Capture dark frames (lens cap on) at multiple analog gains, average per Bayer phase `(R, Gr, Gb, B)` → set `black_level` (IMX219 = `64` in 10-bit).
-2. **Defect Pixel Correction (`RAWFE OTFDPC` + `LUTDPC`)** — Enabled in `vpac_viss_hw.c` (`OTFDPC_EN = 1`, 8 piecewise-linear threshold/slope knees at `0x15C..0x178`) to eliminate isolated hot/dead sensor pixels (the blue/green/red specks seen at high gain) before WB/demosaic.
-3. **Lens Shading Correction (`RAWFE LSC`, `0x17C` + 2D gain mesh)** — Capture a uniform flat-field (diffuser/grey card) frame; compute per-channel `R/Gr/Gb/B` inverse radial/2D gain tables to remove brightness falloff and green/magenta corner color cast (very noticeable on IMX219's small lens).
-4. **White Balance (`RAWFE WB2_GAIN`) & Color Correction Matrix (`FCP_FCC CCM`)** — Capture a ColorChecker / Macbeth 24-patch chart under target illuminants (D65 daylight, TL84 fluorescent, A tungsten), neutralize the grey patches with `WB2` gains, and solve a least-squares 3×3 row-normalized `S12Q8` CCM minimizing ΔE color error across the 18 color patches (currently using a D65 IMX219 matrix).
-5. **Spatial Noise Filtering (`VISS_NSF4V`, enabled via `VISS_TOP.VISS_CNTL`)** — Measure per-channel noise variance vs intensity at multiple analog gains (from flat patches) to build gain-indexed piecewise-linear soft-threshold curves; removes high-ISO chroma/luma grain without blurring edges.
-6. **Edge-Adaptive Demosaic (`FCP_CFA`) & Edge Enhancement (`FCP_EE`)** — Tune `CFA` directional blend thresholds (`0x1D8C`) + directional `d=0/1/2` 6×6 kernels to eliminate zipper artifacts on fine edges, then optionally enable `EE` (`0x0F0D0008`) for crisp luma sharpening.
-7. **Tone Mapping / Gamma (`FCP_FCC CONTRASTC1/2/3` & `GLBCE`)** — Currently uses a 513-entry IEC 61966-2-1 sRGB LUT; optionally enable `GLBCE` for local dynamic-range expansion in high-contrast scenes.
+| Hardware Stage | V4L2 Control ID | Range (Default) | Measured Silicon Effect (`1640×1232`) |
+|---|---|---|---|
+| **Spatial Denoise (`NSF4V`)** | `VPAC_CID_NSF4_STRENGTH` (`0x00981900`) | `0..100` (`30`) | Flat-patch noise std `1.72 → 1.17 (30) → 0.52 (70) → 0.39 (100)` (`+39 µs`) |
+| **Edge Sharpness (`FCP EE`)** | `V4L2_CID_SHARPNESS` (`0x0098091b`) | `0..100` (`25`) | 12-bit halo-free 5×5 YES sharpening; Laplacian var `49.1 → 96.6 (80)` (`+5 µs`) |
+| **Lens Shading (`RAWFE LSC`)** | `VPAC_CID_LSC_STRENGTH` (`0x00981902`) | `0..100%` (`45%`) | 64×64 Q8+1 radial + R/B mesh; corner ratio `0.376 → 0.451 (50) → 0.511 (100)` (`+0 µs`) |
+| **Local WDR Contrast (`GLBCE`)** | `VPAC_CID_GLBCE_STRENGTH` (`0x00981903`) | `0..100` (`0`) | Iridix tone mapping; shadow `p10: 65 → 83`, highlight `p90: 208 → 196` (`+15 µs`) |
+| **Defect Pixel (`OTF DPC`)** | `VPAC_CID_DPC_STRENGTH` (`0x00981901`) | `0..100` (`50`) | Tunable 8-knee hot/dead pixel suppressor (`20 → 0` blue spikes >40 LSB) |
+| **Color Saturation (`FCC`)** | `V4L2_CID_SATURATION` (`0x00980902`) | `0..200%` (`100%`) | Live BT.601 RGB→YCbCr chroma scaling (`0%` = pure monochrome, `160%` = `1.59×`) |
+| **Contrast (`FCC LUT`)** | `V4L2_CID_CONTRAST` (`0x00980901`) | `50..150%` (`100%`) | Recomputed live into the 513-entry 12-bit hardware Gamma/Contrast LUT |
+| **Gamma (`FCC LUT`)** | `V4L2_CID_GAMMA` (`0x00980910`) | `100..300` (`220`) | Pure-integer fixed-point `1.00..3.00` hardware LUT (IEC sRGB fast-path at `2.20`) |
+| **Black Level (`RAWFE`)** | `V4L2_CID_BRIGHTNESS` (`0x00980900`) | `0..255` (`64`) | Per-channel pedestal subtraction before WB2 |
+| **Color Matrix (`FCP CCM`)** | `VPAC_CID_CCM_ENABLE` (`0x00981904`) | `0..1` (`1`) | IMX219 D65 3×3 S12Q8 color correction matrix toggle |
+| **White Balance & Gain** | `RED_BALANCE` / `BLUE_BALANCE` / `GAIN` | `100..4000` (`1000`) | Live RAWFE WB2 U13Q9 per-channel gains (`1000 = 1.000×`) |
+
+All 8 stages combined execute on VISS0 silicon in **3.24 ms** (`~308 FPS` silicon capacity, **30.0 FPS** end-to-end live MJPEG stream, `frames_err=0`) with differential per-frame caching (`vpac_viss_hw_apply_frame`) so steady-state register writes take ~1 µs and heavy LUT/mesh blocks only reprogram when a slider moves.
 

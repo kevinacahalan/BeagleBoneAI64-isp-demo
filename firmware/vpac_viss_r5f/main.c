@@ -401,13 +401,12 @@ int main(void)
 	uint16_t ch_psil[NUM_CH]  = { 0x4840U, 0x4841U };
 	uint16_t ch_cq[NUM_CH];
 	uint32_t tx_widx[NUM_CH]  = { 0U, 0U };
-	int hw_configured = 0;
-	uint16_t cfg_w = 0, cfg_h = 0;
-	uint8_t cfg_bayer = 0, cfg_bits = 0, cfg_out_fmt = 0;
+	struct vpac_viss_hw_cache hw_cache;
 	uint32_t c;
 	int ret;
 
 	/* Initialize shared memory & DMA structures */
+	memset(&hw_cache, 0, sizeof(hw_cache));
 	memset((void *)shm, 0, sizeof(*shm));
 	memset(dma, 0, sizeof(*dma));
 	shm->version = VPAC_R5F_VERSION;
@@ -505,22 +504,10 @@ int main(void)
 
 			memcpy(&p, (const void *)&shm->params, sizeof(p));
 
-			if (!hw_configured ||
-			    cfg_w != p.width || cfg_h != p.height ||
-			    cfg_bayer != p.in_bayer || cfg_bits != p.in_bits ||
-			    cfg_out_fmt != p.out_fmt) {
-				vpac_viss_hw_configure((viss_iomem_t)VPAC0_VISS_PHYS,
-						       (viss_iomem_t)VPAC0_HTS_PHYS,
-						       &p, ch_utc[CH_IN], ch_utc[CH_OUT]);
-				hw_configured = 1;
-				cfg_w = p.width;
-				cfg_h = p.height;
-				cfg_bayer = p.in_bayer;
-				cfg_bits = p.in_bits;
-				cfg_out_fmt = p.out_fmt;
-			} else {
-				vpac_viss_hw_update_wb_ccm((viss_iomem_t)VPAC0_VISS_PHYS, &p);
-			}
+			vpac_viss_hw_apply_frame((viss_iomem_t)VPAC0_VISS_PHYS,
+						 (viss_iomem_t)VPAC0_HTS_PHYS,
+						 &hw_cache, &p,
+						 ch_utc[CH_IN], ch_utc[CH_OUT]);
 
 			vpac_viss_hw_build_trpds(&dma->desc[CH_IN], &dma->desc[CH_OUT],
 						 src_pa, dst_pa,

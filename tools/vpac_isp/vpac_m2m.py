@@ -30,11 +30,21 @@ V4L2_CAP_DEVICE_CAPS = 0x80000000
 
 V4L2_CID_BASE = 0x00980900
 V4L2_CID_BRIGHTNESS = V4L2_CID_BASE + 0
+V4L2_CID_CONTRAST = V4L2_CID_BASE + 1
 V4L2_CID_SATURATION = V4L2_CID_BASE + 2
 V4L2_CID_RED_BALANCE = V4L2_CID_BASE + 14
 V4L2_CID_BLUE_BALANCE = V4L2_CID_BASE + 15
 V4L2_CID_GAMMA = V4L2_CID_BASE + 16
 V4L2_CID_GAIN = V4L2_CID_BASE + 19
+V4L2_CID_SHARPNESS = V4L2_CID_BASE + 27
+
+# Custom VPAC0/VISS0 hardware ISP controls (match drivers/vpac_viss/vpac_viss_hw.h)
+VPAC_CID_BASE = V4L2_CID_BASE + 0x1000
+VPAC_CID_NSF4_STRENGTH = VPAC_CID_BASE + 0   # 0..100 Spatial Denoise (NSF4V)
+VPAC_CID_DPC_STRENGTH = VPAC_CID_BASE + 1    # 0..100 Defect Pixel (OTF DPC)
+VPAC_CID_LSC_STRENGTH = VPAC_CID_BASE + 2    # 0..100 Lens Shading (RAWFE LSC)
+VPAC_CID_GLBCE_STRENGTH = VPAC_CID_BASE + 3  # 0..100 Local WDR Contrast (GLBCE)
+VPAC_CID_CCM_ENABLE = VPAC_CID_BASE + 4      # 0..1   IMX219 D65 3x3 CCM
 
 
 def _fourcc(s: str) -> int:
@@ -248,6 +258,7 @@ class VpacVissM2M:
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
         self._streaming = True
+        self._ctrl_cache: dict[int, int] = {}
 
     def _set_fmt(self, buf_type: int, w: int, h: int, fourcc: str) -> int:
         fmt = v4l2_format()
@@ -289,9 +300,13 @@ class VpacVissM2M:
             offset=buf.m.offset,
         )
 
-    def set_ctrl(self, cid: int, val: int) -> None:
-        c = v4l2_control(id=cid, value=int(val))
+    def set_ctrl(self, cid: int, val: int, force: bool = False) -> None:
+        ival = int(val)
+        if not force and self._ctrl_cache.get(cid) == ival:
+            return
+        c = v4l2_control(id=cid, value=ival)
         fcntl.ioctl(self.fd, VIDIOC_S_CTRL, c)
+        self._ctrl_cache[cid] = ival
 
     def set_isp_params(
         self,
@@ -299,15 +314,33 @@ class VpacVissM2M:
         b_gain: float = 1.0,
         global_gain: float = 1.0,
         black_level: int = 64,
-        gamma: bool = True,
+        gamma: float | bool = 2.2,
+        contrast: int = 100,
+        saturation: int = 100,
+        sharpness: int = 25,
+        nsf4_strength: int = 30,
+        dpc_strength: int = 50,
+        lsc_strength: int = 45,
+        glbce_strength: int = 0,
         ccm: bool = True,
     ) -> None:
+        if isinstance(gamma, bool):
+            gamma_centi = 220 if gamma else 100
+        else:
+            gamma_centi = max(100, min(300, int(round(float(gamma) * 100.0))))
         self.set_ctrl(V4L2_CID_RED_BALANCE, max(100, min(4000, int(round(r_gain * 1000)))))
         self.set_ctrl(V4L2_CID_BLUE_BALANCE, max(100, min(4000, int(round(b_gain * 1000)))))
         self.set_ctrl(V4L2_CID_GAIN, max(100, min(4000, int(round(global_gain * 1000)))))
         self.set_ctrl(V4L2_CID_BRIGHTNESS, max(0, min(255, int(black_level))))
-        self.set_ctrl(V4L2_CID_GAMMA, 1 if gamma else 0)
-        self.set_ctrl(V4L2_CID_SATURATION, 1 if ccm else 0)
+        self.set_ctrl(V4L2_CID_GAMMA, gamma_centi)
+        self.set_ctrl(V4L2_CID_CONTRAST, max(50, min(150, int(contrast))))
+        self.set_ctrl(V4L2_CID_SATURATION, max(0, min(200, int(saturation))))
+        self.set_ctrl(V4L2_CID_SHARPNESS, max(0, min(100, int(sharpness))))
+        self.set_ctrl(VPAC_CID_NSF4_STRENGTH, max(0, min(100, int(nsf4_strength))))
+        self.set_ctrl(VPAC_CID_DPC_STRENGTH, max(0, min(100, int(dpc_strength))))
+        self.set_ctrl(VPAC_CID_LSC_STRENGTH, max(0, min(100, int(lsc_strength))))
+        self.set_ctrl(VPAC_CID_GLBCE_STRENGTH, max(0, min(100, int(glbce_strength))))
+        self.set_ctrl(VPAC_CID_CCM_ENABLE, 1 if ccm else 0)
 
     def process_dmabuf(self, dmabuf_fd: int, buf_index: int = 0, timeout_s: float = 1.0) -> mmap.mmap:
         """Zero-copy input via DMABUF fd; returns mapped capture buffer (YUYV)."""
@@ -400,6 +433,15 @@ if __name__ == "__main__":
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--r-gain", type=float, default=1.0)
     ap.add_argument("--b-gain", type=float, default=1.0)
+    ap.add_argument("--black-level", type=int, default=64)
+    ap.add_argument("--gamma-val", type=float, default=2.2)
+    ap.add_argument("--contrast", type=int, default=100)
+    ap.add_argument("--sat", type=int, default=100)
+    ap.add_argument("--ee", type=int, default=25)
+    ap.add_argument("--nsf4", type=int, default=30)
+    ap.add_argument("--dpc", type=int, default=50)
+    ap.add_argument("--lsc", type=int, default=45)
+    ap.add_argument("--glbce", type=int, default=0)
     ap.add_argument("--auto-wb", action="store_true", help="Compute gray-world AWB gains from raw frame")
     ap.add_argument("--no-ccm", action="store_true")
     ap.add_argument("--no-gamma", action="store_true")
@@ -413,9 +455,9 @@ if __name__ == "__main__":
     r_gain, b_gain = args.r_gain, args.b_gain
     if args.auto_wb:
         arr = np.frombuffer(raw, dtype=np.uint16).reshape((args.height, args.width))
-        r_m = max(float(arr[0::8, 0::8].mean()) - 64.0, 1.0)
-        g_m = max(float(((arr[0::8, 1::8].astype(np.float32) + arr[1::8, 0::8].astype(np.float32)) * 0.5).mean()) - 64.0, 1.0)
-        b_m = max(float(arr[1::8, 1::8].mean()) - 64.0, 1.0)
+        r_m = max(float(arr[0::8, 0::8].mean()) - args.black_level, 1.0)
+        g_m = max(float(((arr[0::8, 1::8].astype(np.float32) + arr[1::8, 0::8].astype(np.float32)) * 0.5).mean()) - args.black_level, 1.0)
+        b_m = max(float(arr[1::8, 1::8].mean()) - args.black_level, 1.0)
         r_gain = float(np.clip(g_m / r_m, 0.55, 2.8))
         b_gain = float(np.clip(g_m / b_m, 0.55, 3.0))
         print(f"Auto-WB from RAW: r_gain={r_gain:.3f}, b_gain={b_gain:.3f}")
@@ -425,8 +467,15 @@ if __name__ == "__main__":
         m2m.set_isp_params(
             r_gain=r_gain,
             b_gain=b_gain,
-            black_level=64,
-            gamma=not args.no_gamma,
+            black_level=args.black_level,
+            gamma=1.0 if args.no_gamma else args.gamma_val,
+            contrast=args.contrast,
+            saturation=args.sat,
+            sharpness=args.ee,
+            nsf4_strength=args.nsf4,
+            dpc_strength=args.dpc,
+            lsc_strength=args.lsc,
+            glbce_strength=args.glbce,
             ccm=not args.no_ccm,
         )
         # Warmup

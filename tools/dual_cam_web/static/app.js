@@ -116,6 +116,42 @@
   bindSlider("csi0", "rgain-csi0", "val-rgain-csi0", "r_gain", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi0", "bgain-csi0", "val-bgain-csi0", "b_gain", (v) => v.toFixed(2), parseFloat);
 
+  // Bind CSI0 VPAC0/VISS0 Hardware ISP Tuning controls
+  bindCheckbox("csi0", "ccm-csi0", "ccm_enable");
+  bindSlider("csi0", "nsf4-csi0", "val-nsf4-csi0", "nsf4_strength", (v) => `${v}`, parseInt);
+  bindSlider("csi0", "ee-csi0", "val-ee-csi0", "ee_strength", (v) => `${v}`, parseInt);
+  bindSlider("csi0", "lsc-csi0", "val-lsc-csi0", "lsc_strength", (v) => `${v}%`, parseInt);
+  bindSlider("csi0", "glbce-csi0", "val-glbce-csi0", "glbce_strength", (v) => `${v}`, parseInt);
+  bindSlider("csi0", "dpc-csi0", "val-dpc-csi0", "dpc_strength", (v) => `${v}`, parseInt);
+  bindSlider("csi0", "sat-csi0", "val-sat-csi0", "saturation", (v) => `${v}%`, parseInt);
+  bindSlider("csi0", "contrast-csi0", "val-contrast-csi0", "contrast", (v) => `${v}%`, parseInt);
+  bindSlider("csi0", "blvl-csi0", "val-blvl-csi0", "black_level", (v) => `${v}`, parseInt);
+
+  const VPAC_PRESETS = {
+    balanced: {
+      nsf4_strength: 30, ee_strength: 25, lsc_strength: 45, glbce_strength: 0,
+      dpc_strength: 50, saturation: 100, contrast: 100, black_level: 64, gamma: 2.2, ccm_enable: true,
+    },
+    lowlight: {
+      nsf4_strength: 65, ee_strength: 20, lsc_strength: 55, glbce_strength: 45,
+      dpc_strength: 75, saturation: 108, contrast: 104, black_level: 64, gamma: 2.3, ccm_enable: true,
+    },
+    bypass: {
+      nsf4_strength: 0, ee_strength: 0, lsc_strength: 0, glbce_strength: 0,
+      dpc_strength: 0, saturation: 100, contrast: 100, black_level: 64, gamma: 2.2, ccm_enable: true,
+    },
+  };
+
+  document.querySelectorAll("[data-vpac-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.vpacPreset;
+      const preset = VPAC_PRESETS[key];
+      if (!preset) return;
+      postControl("csi0", preset);
+      showToast(`Applied VPAC0/VISS0 preset: ${btn.textContent}`);
+    });
+  });
+
   // Bind CSI1 (VD66GY)
   bindCheckbox("csi1", "ae-csi1", "ae");
   bindCheckbox("csi1", "awb-csi1", "awb");
@@ -204,10 +240,37 @@
 
     if (camId === "csi0") {
       const hwEl = document.getElementById("hwisp-csi0");
-      if (hwEl) hwEl.checked = !!cam.controls.hw_isp;
+      const hwActive = !!cam.controls.hw_isp;
+      if (hwEl) hwEl.checked = hwActive;
       setDisabled("hwisp-csi0", "wrap-hwisp-csi0", !cam.hw_isp_available);
       setDisabled("aetarget-csi0", "wrap-aetarget-csi0", !cam.controls.ae);
       updateSliderValue("aetarget-csi0", "val-aetarget-csi0", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
+
+      const badge = document.getElementById("badge-vpac-csi0");
+      if (badge) {
+        badge.textContent = hwActive ? "Hardware pipeline active" : "A72 SW mode (VPAC off)";
+        badge.classList.toggle("is-off", !hwActive);
+      }
+      const ccmEl = document.getElementById("ccm-csi0");
+      if (ccmEl) ccmEl.checked = !!cam.controls.ccm_enable;
+      setDisabled("ccm-csi0", "wrap-ccm-csi0", !hwActive);
+      document.querySelectorAll("[data-vpac-preset]").forEach((b) => {
+        b.disabled = !hwActive;
+      });
+      const vpacSliders = [
+        ["nsf4-csi0", "wrap-nsf4-csi0", "val-nsf4-csi0", cam.controls.nsf4_strength, (v) => `${v}`],
+        ["ee-csi0", "wrap-ee-csi0", "val-ee-csi0", cam.controls.ee_strength, (v) => `${v}`],
+        ["lsc-csi0", "wrap-lsc-csi0", "val-lsc-csi0", cam.controls.lsc_strength, (v) => `${v}%`],
+        ["glbce-csi0", "wrap-glbce-csi0", "val-glbce-csi0", cam.controls.glbce_strength, (v) => `${v}`],
+        ["dpc-csi0", "wrap-dpc-csi0", "val-dpc-csi0", cam.controls.dpc_strength, (v) => `${v}`],
+        ["sat-csi0", "wrap-sat-csi0", "val-sat-csi0", cam.controls.saturation, (v) => `${v}%`],
+        ["contrast-csi0", "wrap-contrast-csi0", "val-contrast-csi0", cam.controls.contrast, (v) => `${v}%`],
+        ["blvl-csi0", "wrap-blvl-csi0", "val-blvl-csi0", cam.controls.black_level, (v) => `${v}`],
+      ];
+      for (const [id, wrap, out, val, fmt] of vpacSliders) {
+        setDisabled(id, wrap, !hwActive);
+        if (val !== undefined) updateSliderValue(id, out, val, fmt(val));
+      }
     } else {
       setDisabled("evbias-csi1", "wrap-evbias-csi1", !cam.controls.ae);
       const ev = cam.controls.ev_bias_stops;

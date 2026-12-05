@@ -19,6 +19,16 @@ class IspSettings:
     flip_h: bool = False
     flip_v: bool = False
     jpeg_quality: int = 82
+    # TI J721E VPAC0/VISS0 hardware ISP pipeline tuning controls (CSI0)
+    nsf4_strength: int = 30
+    ee_strength: int = 25
+    lsc_strength: int = 45
+    dpc_strength: int = 50
+    glbce_strength: int = 0
+    saturation: int = 100
+    contrast: int = 100
+    black_level: int = 64
+    ccm_enable: bool = True
 
 
 @dataclass

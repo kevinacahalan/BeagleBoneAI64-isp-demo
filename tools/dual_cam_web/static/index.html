@@ -121,6 +121,68 @@
           </div>
         </div>
       </details>
+
+      <details class="controls-drawer hw-isp-drawer" id="drawer-vpac-csi0" open>
+        <summary>
+          <span>VPAC0/VISS0 Hardware ISP Tuning</span>
+          <span class="drawer-badge" id="badge-vpac-csi0">Hardware pipeline active</span>
+        </summary>
+        <div class="controls-grid" id="vpac-controls-csi0">
+          <div class="ctrl-row">
+            <label class="toggle" id="wrap-ccm-csi0">
+              <input type="checkbox" id="ccm-csi0" checked />
+              <span>Color Matrix (D65 CCM)</span>
+            </label>
+            <div class="preset-group" role="group" aria-label="VPAC ISP presets">
+              <button type="button" class="preset-btn" data-vpac-preset="balanced">Balanced</button>
+              <button type="button" class="preset-btn" data-vpac-preset="lowlight">Low-Light WDR</button>
+              <button type="button" class="preset-btn" data-vpac-preset="bypass">Filters Off</button>
+            </div>
+          </div>
+
+          <div class="sliders-grid">
+            <label class="slider-ctrl" id="wrap-nsf4-csi0">
+              <span class="slider-head"><span>Spatial Denoise (NSF4V)</span><output id="val-nsf4-csi0">30</output></span>
+              <input type="range" id="nsf4-csi0" min="0" max="100" step="1" value="30" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-ee-csi0">
+              <span class="slider-head"><span>Edge Sharpness (FCP EE)</span><output id="val-ee-csi0">25</output></span>
+              <input type="range" id="ee-csi0" min="0" max="100" step="1" value="25" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-lsc-csi0">
+              <span class="slider-head"><span>Lens Shading (RAWFE LSC)</span><output id="val-lsc-csi0">45%</output></span>
+              <input type="range" id="lsc-csi0" min="0" max="100" step="1" value="45" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-glbce-csi0">
+              <span class="slider-head"><span>Local WDR Contrast (GLBCE)</span><output id="val-glbce-csi0">0</output></span>
+              <input type="range" id="glbce-csi0" min="0" max="100" step="1" value="0" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-dpc-csi0">
+              <span class="slider-head"><span>Defect Pixel (OTF DPC)</span><output id="val-dpc-csi0">50</output></span>
+              <input type="range" id="dpc-csi0" min="0" max="100" step="1" value="50" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-sat-csi0">
+              <span class="slider-head"><span>Color Saturation (FCC)</span><output id="val-sat-csi0">100%</output></span>
+              <input type="range" id="sat-csi0" min="0" max="200" step="2" value="100" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-contrast-csi0">
+              <span class="slider-head"><span>Contrast (FCC LUT)</span><output id="val-contrast-csi0">100%</output></span>
+              <input type="range" id="contrast-csi0" min="50" max="150" step="2" value="100" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-blvl-csi0">
+              <span class="slider-head"><span>Black Level (RAWFE)</span><output id="val-blvl-csi0">64</output></span>
+              <input type="range" id="blvl-csi0" min="0" max="128" step="1" value="64" />
+            </label>
+          </div>
+        </div>
+      </details>
     </section>
 
     <!-- CSI1: ST VD66GY -->

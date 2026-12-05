@@ -79,7 +79,14 @@ struct vpac_r5f_ctx {
 	u16 b_gain_milli;
 	u16 global_gain_milli;
 	u16 black_level;
-	u8  gamma_enable;
+	u16 gamma_centi;
+	u16 contrast_pct;
+	u16 saturation_pct;
+	u8  ee_strength;
+	u8  nsf4_strength;
+	u8  dpc_strength;
+	u8  lsc_strength;
+	u8  glbce_strength;
 	u8  use_ccm;
 };
 
@@ -162,7 +169,15 @@ static void vpac_r5f_job_work(struct work_struct *work)
 	p.b_gain_milli = ctx->b_gain_milli;
 	p.global_gain_milli = ctx->global_gain_milli;
 	p.black_level = ctx->black_level;
-	p.gamma_enable = ctx->gamma_enable;
+	p.gamma_enable = (ctx->gamma_centi > 102 || ctx->contrast_pct != 100) ? 1 : 0;
+	p.gamma_centi = ctx->gamma_centi;
+	p.contrast_pct = ctx->contrast_pct;
+	p.saturation_pct = ctx->saturation_pct;
+	p.ee_strength = ctx->ee_strength;
+	p.nsf4_strength = ctx->nsf4_strength;
+	p.dpc_strength = ctx->dpc_strength;
+	p.lsc_strength = ctx->lsc_strength;
+	p.glbce_strength = ctx->glbce_strength;
 	p.use_ccm = ctx->use_ccm;
 
 	mutex_lock(&dev->rpc_lock);
@@ -217,12 +232,19 @@ static int vpac_r5f_s_ctrl(struct v4l2_ctrl *ctrl)
 		container_of(ctrl->handler, struct vpac_r5f_ctx, ctrl_hdl);
 
 	switch (ctrl->id) {
-	case V4L2_CID_RED_BALANCE:  ctx->r_gain_milli = ctrl->val; break;
-	case V4L2_CID_BLUE_BALANCE: ctx->b_gain_milli = ctrl->val; break;
-	case V4L2_CID_GAIN:         ctx->global_gain_milli = ctrl->val; break;
-	case V4L2_CID_BRIGHTNESS:   ctx->black_level = ctrl->val; break;
-	case V4L2_CID_GAMMA:        ctx->gamma_enable = ctrl->val ? 1 : 0; break;
-	case V4L2_CID_SATURATION:   ctx->use_ccm = ctrl->val ? 1 : 0; break;
+	case V4L2_CID_RED_BALANCE:    ctx->r_gain_milli = ctrl->val; break;
+	case V4L2_CID_BLUE_BALANCE:   ctx->b_gain_milli = ctrl->val; break;
+	case V4L2_CID_GAIN:           ctx->global_gain_milli = ctrl->val; break;
+	case V4L2_CID_BRIGHTNESS:     ctx->black_level = ctrl->val; break;
+	case V4L2_CID_GAMMA:          ctx->gamma_centi = ctrl->val; break;
+	case V4L2_CID_CONTRAST:       ctx->contrast_pct = ctrl->val; break;
+	case V4L2_CID_SATURATION:     ctx->saturation_pct = ctrl->val; break;
+	case V4L2_CID_SHARPNESS:      ctx->ee_strength = ctrl->val; break;
+	case VPAC_CID_NSF4_STRENGTH:  ctx->nsf4_strength = ctrl->val; break;
+	case VPAC_CID_DPC_STRENGTH:   ctx->dpc_strength = ctrl->val; break;
+	case VPAC_CID_LSC_STRENGTH:   ctx->lsc_strength = ctrl->val; break;
+	case VPAC_CID_GLBCE_STRENGTH: ctx->glbce_strength = ctrl->val; break;
+	case VPAC_CID_CCM_ENABLE:     ctx->use_ccm = ctrl->val ? 1 : 0; break;
 	default: return -EINVAL;
 	}
 	return 0;
@@ -230,6 +252,44 @@ static int vpac_r5f_s_ctrl(struct v4l2_ctrl *ctrl)
 
 static const struct v4l2_ctrl_ops vpac_r5f_ctrl_ops = {
 	.s_ctrl = vpac_r5f_s_ctrl,
+};
+
+static const struct v4l2_ctrl_config vpac_custom_ctrls[] = {
+	{
+		.ops  = &vpac_r5f_ctrl_ops,
+		.id   = VPAC_CID_NSF4_STRENGTH,
+		.name = "Spatial Denoise (NSF4V)",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min  = 0, .max = 100, .step = 1, .def = 30,
+	},
+	{
+		.ops  = &vpac_r5f_ctrl_ops,
+		.id   = VPAC_CID_DPC_STRENGTH,
+		.name = "Defect Pixel (OTF DPC)",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min  = 0, .max = 100, .step = 1, .def = 50,
+	},
+	{
+		.ops  = &vpac_r5f_ctrl_ops,
+		.id   = VPAC_CID_LSC_STRENGTH,
+		.name = "Lens Shading (LSC)",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min  = 0, .max = 100, .step = 1, .def = 45,
+	},
+	{
+		.ops  = &vpac_r5f_ctrl_ops,
+		.id   = VPAC_CID_GLBCE_STRENGTH,
+		.name = "Local WDR Contrast (GLBCE)",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min  = 0, .max = 100, .step = 1, .def = 0,
+	},
+	{
+		.ops  = &vpac_r5f_ctrl_ops,
+		.id   = VPAC_CID_CCM_ENABLE,
+		.name = "Color Matrix (CCM)",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.min  = 0, .max = 1, .step = 1, .def = 1,
+	},
 };
 
 /* ---------------- VB2 Queue Ops ---------------- */
@@ -468,11 +528,18 @@ static int vpac_open(struct file *file)
 	ctx->b_gain_milli = 1000;
 	ctx->global_gain_milli = 1000;
 	ctx->black_level = 64;
-	ctx->gamma_enable = 1;
+	ctx->gamma_centi = 220;
+	ctx->contrast_pct = 100;
+	ctx->saturation_pct = 100;
+	ctx->ee_strength = 25;
+	ctx->nsf4_strength = 30;
+	ctx->dpc_strength = 50;
+	ctx->lsc_strength = 45;
+	ctx->glbce_strength = 0;
 	ctx->use_ccm = 1;
 
 	v4l2_fh_init(&ctx->fh, &dev->vfd);
-	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 6);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 13);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
 			  V4L2_CID_RED_BALANCE, 100, 4000, 1, 1000);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
@@ -482,9 +549,15 @@ static int vpac_open(struct file *file)
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
 			  V4L2_CID_BRIGHTNESS, 0, 255, 1, 64);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
-			  V4L2_CID_GAMMA, 0, 1, 1, 1);
+			  V4L2_CID_GAMMA, 100, 300, 1, 220);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
-			  V4L2_CID_SATURATION, 0, 1, 1, 1);
+			  V4L2_CID_CONTRAST, 50, 150, 1, 100);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_SATURATION, 0, 200, 1, 100);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_r5f_ctrl_ops,
+			  V4L2_CID_SHARPNESS, 0, 100, 1, 25);
+	for (ret = 0; ret < ARRAY_SIZE(vpac_custom_ctrls); ret++)
+		v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &vpac_custom_ctrls[ret], NULL);
 	if (ctx->ctrl_hdl.error) {
 		ret = ctx->ctrl_hdl.error;
 		goto err_ctrl;

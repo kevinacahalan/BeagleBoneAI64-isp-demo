@@ -222,13 +222,6 @@ class CameraWorker:
                             del raw_view
 
                             r_gain, b_gain = self.isp._update_awb(r_mean, g_mean, b_mean, settings_copy)
-                            self._vpac.set_isp_params(
-                                r_gain=r_gain,
-                                b_gain=b_gain,
-                                black_level=64,
-                                gamma=(settings_copy.gamma > 1.05),
-                                ccm=True,
-                            )
                             cached_stats = FrameStats(
                                 mean_luma=round(g_mean, 4),
                                 p99_luma=round(p99, 4),
@@ -238,6 +231,22 @@ class CameraWorker:
                                 b_gain=round(b_gain, 3),
                             )
                         stats = cached_stats
+                        cur_rg = self.isp.awb_r if settings_copy.awb else settings_copy.r_gain
+                        cur_bg = self.isp.awb_b if settings_copy.awb else settings_copy.b_gain
+                        self._vpac.set_isp_params(
+                            r_gain=cur_rg,
+                            b_gain=cur_bg,
+                            black_level=settings_copy.black_level,
+                            gamma=settings_copy.gamma,
+                            contrast=settings_copy.contrast,
+                            saturation=settings_copy.saturation,
+                            sharpness=settings_copy.ee_strength,
+                            nsf4_strength=settings_copy.nsf4_strength,
+                            dpc_strength=settings_copy.dpc_strength,
+                            lsc_strength=settings_copy.lsc_strength,
+                            glbce_strength=settings_copy.glbce_strength,
+                            ccm=settings_copy.ccm_enable,
+                        )
 
                         t_hw0 = time.perf_counter()
                         cap_mm = self._vpac.process_dmabuf(dmabuf_fd, buf_index=buf_idx)
@@ -403,6 +412,24 @@ class CameraWorker:
             if self.is_imx219:
                 if "hw_isp" in payload and self.hw_isp_available:
                     self.hw_isp_enabled = bool(payload["hw_isp"])
+                if "nsf4_strength" in payload:
+                    self.settings.nsf4_strength = max(0, min(100, int(payload["nsf4_strength"])))
+                if "ee_strength" in payload:
+                    self.settings.ee_strength = max(0, min(100, int(payload["ee_strength"])))
+                if "lsc_strength" in payload:
+                    self.settings.lsc_strength = max(0, min(100, int(payload["lsc_strength"])))
+                if "dpc_strength" in payload:
+                    self.settings.dpc_strength = max(0, min(100, int(payload["dpc_strength"])))
+                if "glbce_strength" in payload:
+                    self.settings.glbce_strength = max(0, min(100, int(payload["glbce_strength"])))
+                if "saturation" in payload:
+                    self.settings.saturation = max(0, min(200, int(payload["saturation"])))
+                if "contrast" in payload:
+                    self.settings.contrast = max(50, min(150, int(payload["contrast"])))
+                if "black_level" in payload:
+                    self.settings.black_level = max(0, min(128, int(payload["black_level"])))
+                if "ccm_enable" in payload:
+                    self.settings.ccm_enable = bool(payload["ccm_enable"])
                 if "ae" in payload:
                     self.ae_enabled = bool(payload["ae"])
                     if self.ae_enabled and self.sw_ae:
@@ -503,6 +530,15 @@ class CameraWorker:
                 "gamma": round(self.settings.gamma, 2),
                 "flip_h": self.settings.flip_h,
                 "flip_v": self.settings.flip_v,
+                "nsf4_strength": self.settings.nsf4_strength,
+                "ee_strength": self.settings.ee_strength,
+                "lsc_strength": self.settings.lsc_strength,
+                "dpc_strength": self.settings.dpc_strength,
+                "glbce_strength": self.settings.glbce_strength,
+                "saturation": self.settings.saturation,
+                "contrast": self.settings.contrast,
+                "black_level": self.settings.black_level,
+                "ccm_enable": self.settings.ccm_enable,
             },
         }
 

@@ -331,6 +331,62 @@ body {
   color: var(--text-primary);
 }
 
+.hw-isp-drawer {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.hw-isp-drawer summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drawer-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-csi0);
+  background: rgba(59, 158, 255, 0.12);
+  border: 1px solid rgba(59, 158, 255, 0.28);
+  border-radius: 4px;
+  padding: 1px 7px;
+}
+
+.drawer-badge.is-off {
+  color: var(--text-muted);
+  background: rgba(140, 153, 173, 0.1);
+  border-color: var(--border-hairline);
+}
+
+.preset-group {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.preset-btn {
+  appearance: none;
+  background: var(--bg-control);
+  color: var(--text-muted);
+  border: 1px solid var(--border-hairline);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.preset-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--cam-accent);
+}
+
+.preset-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .controls-grid {
   display: flex;
   flex-direction: column;

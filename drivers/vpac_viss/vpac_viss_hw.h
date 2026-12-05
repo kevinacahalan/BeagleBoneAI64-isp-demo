@@ -63,9 +63,12 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 /* VISS sub-block offsets from VPAC0_VISS_PHYS */
 #define VISS_TOP_OFF         0x00000U
 #define VISS_LSE_OFF         0x00400U
+#define VISS_GLBCE_OFF       0x03800U
 #define VISS_CFA_OFF         0x08000U
 #define VISS_FCC_OFF         0x10000U
 #define VISS_RAWFE_OFF       0x20000U
+#define VISS_RAWFE_LSC_OFF   0x28000U
+#define VISS_NSF4V_OFF       0x40000U
 #define VISS_EE_OFF          0x50000U
 
 /* HTS register offsets from VPAC0_HTS_PHYS */
@@ -91,9 +94,12 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define HTS_DMA243_SCH       0x21F0U
 #define HTS_DMA243_C0        0x2200U
 
-/* SL2 circular line-buffer layout (within 2 MB VPAC0_SL2) */
-#define VPAC_CBUF_IN_LINES   8U
-#define VPAC_CBUF_OUT_LINES  4U
+/* SL2 circular line-buffer layout (within 2 MB VPAC0_SL2)
+ * 28 input lines (93 KB @ 1640px) gives >=20-line preload headroom so even the
+ * full RAWFE + NSF4V(7L) + GLBCE(1L) + CFA(3L) + EE(2L) pipe never races DMA0.
+ */
+#define VPAC_CBUF_IN_LINES   28U
+#define VPAC_CBUF_OUT_LINES  8U
 #define VPAC_SL2_IN_OFF      0x00000U
 #define VPAC_SL2_OUT0_OFF    0x20000U
 
@@ -106,6 +112,14 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 /* Supported output formats */
 #define VPAC_OUT_FMT_YUYV    0U
 #define VPAC_OUT_FMT_UYVY    1U
+
+/* Custom V4L2 user control IDs (shared by Option 1, Option 2, and Python client) */
+#define VPAC_CID_BASE            (0x00980900U + 0x1000U)
+#define VPAC_CID_NSF4_STRENGTH   (VPAC_CID_BASE + 0U) /* 0..100: Spatial Denoise (NSF4V) */
+#define VPAC_CID_DPC_STRENGTH    (VPAC_CID_BASE + 1U) /* 0..100: Defect Pixel (OTF DPC) */
+#define VPAC_CID_LSC_STRENGTH    (VPAC_CID_BASE + 2U) /* 0..100: Lens Shading (LSC) */
+#define VPAC_CID_GLBCE_STRENGTH  (VPAC_CID_BASE + 3U) /* 0..100: Local WDR Contrast (GLBCE) */
+#define VPAC_CID_CCM_ENABLE      (VPAC_CID_BASE + 4U) /* 0..1:   IMX219 D65 3x3 CCM */
 
 /*
  * CPPI5 Type-9 Transfer Request (64 bytes, 64-byte aligned).
@@ -157,7 +171,7 @@ struct vpac_viss_params {
 	viss_u8  in_bayer;     /* VPAC_BAYER_* */
 	viss_u8  in_bits;      /* 10 (16-bit container RG10) or 8 */
 	viss_u8  out_fmt;      /* VPAC_OUT_FMT_YUYV or UYVY */
-	viss_u8  gamma_enable; /* 1 = hardware 513-entry sRGB LUT, 0 = linear */
+	viss_u8  gamma_enable; /* 1 = hardware 513-entry gamma/contrast LUT, 0 = linear */
 	viss_u16 black_level;  /* subtracted in RAWFE WB2 (IMX219: 64) */
 	/* Gains in 1/1000ths (1000 = 1.000x). Auto-scaled for 10->12b RAWFE! */
 	viss_u16 r_gain_milli;
@@ -167,6 +181,35 @@ struct vpac_viss_params {
 	/* Optional 3x3 CCM in S12Q8 (256 = 1.0). Set use_ccm=1 to apply. */
 	viss_u8  use_ccm;
 	viss_s16 ccm[3][3];
+	/* Full VISS0 hardware ISP tuning controls */
+	viss_u8  dpc_strength;   /* 0=off, 1..100 (RAWFE OTF DPC) */
+	viss_u8  lsc_strength;   /* 0=off, 1..100 (RAWFE 2D LSC) */
+	viss_u8  nsf4_strength;  /* 0=off, 1..100 (VISS NSF4V spatial denoiser) */
+	viss_u8  glbce_strength; /* 0=off, 1..100 (VISS GLBCE local WDR contrast) */
+	viss_u8  ee_strength;    /* 0=off, 1..100 (FCP EE 5x5 edge sharpener) */
+	viss_u8  rsv_pad;
+	viss_u16 gamma_centi;    /* 100..300 (1.00..3.00, default 220 = 2.20) */
+	viss_u16 contrast_pct;   /* 50..150 (default 100) */
+	viss_u16 saturation_pct; /* 0..200 (default 100) */
+};
+
+/* Cached hardware state so per-frame updates only touch changed LUTs/blocks */
+struct vpac_viss_hw_cache {
+	viss_u8  valid;
+	viss_u8  in_bayer;
+	viss_u8  in_bits;
+	viss_u8  out_fmt;
+	viss_u16 width;
+	viss_u16 height;
+	viss_u8  dpc_strength;
+	viss_u8  lsc_strength;
+	viss_u8  nsf4_strength;
+	viss_u8  glbce_strength;
+	viss_u8  ee_strength;
+	viss_u8  gamma_enable;
+	viss_u16 gamma_centi;
+	viss_u16 contrast_pct;
+	viss_u8  glbce_inited;
 };
 
 void vpac_viss_params_default_imx219(struct vpac_viss_params *p,
@@ -175,6 +218,11 @@ void vpac_viss_params_default_imx219(struct vpac_viss_params *p,
 void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 			    const struct vpac_viss_params *p,
 			    viss_u16 utc_in_ch, viss_u16 utc_out_ch);
+
+void vpac_viss_hw_apply_frame(viss_iomem_t viss, viss_iomem_t hts,
+			      struct vpac_viss_hw_cache *cache,
+			      const struct vpac_viss_params *p,
+			      viss_u16 utc_in_ch, viss_u16 utc_out_ch);
 
 void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 				const struct vpac_viss_params *p);
