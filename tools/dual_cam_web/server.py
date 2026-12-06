@@ -38,11 +38,13 @@ from v4l2_capture import (
     MediaCameraInfo,
     SubdevControls,
     V4L2MmapCapture,
+    V4L2_CID_3A_LOCK,
     V4L2_CID_ANALOGUE_GAIN,
     V4L2_CID_AUTO_EXPOSURE_BIAS,
     V4L2_CID_DIGITAL_GAIN,
     V4L2_CID_EXPOSURE,
     V4L2_CID_EXPOSURE_AUTO,
+    V4L2_CID_TEST_PATTERN,
     V4L2_CID_VBLANK,
     configure_media_pipeline,
     discover_cameras,
@@ -116,23 +118,31 @@ class CameraWorker:
         else:
             self.width = 1120
             self.height = 1360
-            self.mbus_fmt = "SGRBG8_1X8"
-            self.fourcc = "GRBG"
-            self.isp = BayerIsp(bayer="GRBG", bits=8, black_level=0)
+            self.mbus_fmt = "SGRBG10_1X10"
+            self.fourcc = "BA10"
+            self.isp = BayerIsp(bayer="GRBG", bits=10, black_level=64)
             self.sw_ae = None
             self.sensor_label = "ST VD66GY"
             self.port_label = "CSI1"
             self.shutter_type = "Global shutter"
-            self.bit_depth = 8
+            self.bit_depth = 10
 
-        self.default_black_level = 64 if self.is_imx219 else 0
-        self.settings = IspSettings(black_level=self.default_black_level)
+        self.default_black_level = 64
+        self.default_dpc_strength = 50 if self.is_imx219 else 15
+        self.settings = IspSettings(
+            black_level=self.default_black_level,
+            dpc_strength=self.default_dpc_strength,
+        )
         self.ae_enabled: bool = True
+        self.ae_lock: bool = False
         self.ae_target: float = 0.24
         self.ev_bias: int = 8  # VD66GY index 0..16 (8 = 0.0 EV)
         self.exposure: int = 1600 if self.is_imx219 else 1420
         self.analogue_gain: int = 160 if self.is_imx219 else 0
-        self.vblank: int = 475 if self.is_imx219 else 804
+        self.digital_gain: int = 256
+        self.vblank: int = 475 if self.is_imx219 else 808
+        self.test_pattern: int = 0
+        self._pending_test_pattern: Optional[int] = None
         self._desired_hw_isp: bool = True
 
         self._lock = threading.Lock()
@@ -181,12 +191,15 @@ class CameraWorker:
 
     def _export_state_unlocked(self) -> dict[str, Any]:
         return {
+            "bit_depth": self.bit_depth,
             "settings": dict(self.settings.__dict__),
             "ae": self.ae_enabled,
+            "ae_lock": self.ae_lock,
             "ae_target": self.ae_target,
             "ev_bias": self.ev_bias,
             "exposure": self.exposure,
             "analogue_gain": self.analogue_gain,
+            "digital_gain": self.digital_gain,
             "vblank": self.vblank,
             "hw_isp": self._desired_hw_isp,
         }
@@ -198,6 +211,7 @@ class CameraWorker:
         all_state = load_persisted_settings()
         st = all_state.get(self.info.cam_id)
         if isinstance(st, dict):
+            prev_bits = int(st.get("bit_depth", 10 if self.is_imx219 else 8))
             s = st.get("settings")
             if isinstance(s, dict):
                 for k, v in s.items():
@@ -205,6 +219,8 @@ class CameraWorker:
                         setattr(self.settings, k, v)
             if "ae" in st:
                 self.ae_enabled = bool(st["ae"])
+            if "ae_lock" in st:
+                self.ae_lock = bool(st["ae_lock"]) and self.ae_enabled
             if "ae_target" in st:
                 self.ae_target = max(0.08, min(0.55, float(st["ae_target"])))
             if "ev_bias" in st:
@@ -213,12 +229,20 @@ class CameraWorker:
                 self.exposure = int(st["exposure"])
             if "analogue_gain" in st:
                 self.analogue_gain = int(st["analogue_gain"])
+            if "digital_gain" in st:
+                self.digital_gain = max(256, min(2048, int(st["digital_gain"])))
             if "vblank" in st:
-                self.vblank = int(st["vblank"])
+                vb = int(st["vblank"])
+                self.vblank = max(32, min(5000, vb)) if self.is_imx219 else max(110, min(64175, vb))
             if "hw_isp" in st:
                 self._desired_hw_isp = bool(st["hw_isp"])
             if self.settings.ae_metering not in ("average", "center"):
                 self.settings.ae_metering = "average"
+            # Migrate legacy 8-bit CSI1 state to 10-bit dark-cal pedestal (64) & lighter VPAC DPC (15)
+            if (not self.is_imx219) and prev_bits < 10:
+                self.settings.black_level = self.default_black_level
+                self.settings.dpc_strength = self.default_dpc_strength
+                self.vblank = 808
 
         if self._lsc_path.is_file():
             try:
@@ -250,9 +274,16 @@ class CameraWorker:
             if self.sw_ae:
                 self.sw_ae.sync_from_manual(self.exposure, self.vblank, self.analogue_gain)
         else:
-            # VD66GY hardware AE enabled by default (0 = Auto Mode)
+            # VD66GY hardware AE, blanking, test pattern, and manual gain controls
+            self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, self.test_pattern)
+            self._subdev.set_ctrl(V4L2_CID_VBLANK, self.vblank)
             self._subdev.set_ctrl(V4L2_CID_EXPOSURE_AUTO, 0 if self.ae_enabled else 1)
             self._subdev.set_ctrl(V4L2_CID_AUTO_EXPOSURE_BIAS, self.ev_bias)
+            self._subdev.set_ctrl(V4L2_CID_3A_LOCK, 1 if (self.ae_enabled and self.ae_lock) else 0)
+            if not self.ae_enabled:
+                self._subdev.set_ctrl(V4L2_CID_EXPOSURE, self.exposure)
+                self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, self.analogue_gain)
+                self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, self.digital_gain)
 
     def _run(self) -> None:
         try:
@@ -339,6 +370,26 @@ class CameraWorker:
             last_t = time.monotonic()
             cached_stats = FrameStats()
             while not self._stop_event.is_set():
+                # Handle grabbed sensor controls (VD66GY test_pattern requires stream stop/start)
+                with self._lock:
+                    pending_tp = self._pending_test_pattern
+                    self._pending_test_pattern = None
+                if pending_tp is not None and (not self.is_imx219) and self._subdev is not None:
+                    try:
+                        self._cap.close()
+                        ok_tp = self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, pending_tp)
+                        self._cap.open_and_start()
+                        with self._lock:
+                            if ok_tp:
+                                self.test_pattern = pending_tp
+                            else:
+                                cur_tp = self._subdev.get_ctrl(V4L2_CID_TEST_PATTERN)
+                                if cur_tp is not None:
+                                    self.test_pattern = cur_tp
+                        last_t = time.monotonic()
+                    except Exception as tp_exc:
+                        sys.stderr.write(f"[{self.info.cam_id}] test_pattern switch failed: {tp_exc}\n")
+
                 grabbed = self._cap.grab_frame(timeout_s=1.5)
                 if grabbed is None:
                     with self._lock:
@@ -521,11 +572,14 @@ class CameraWorker:
                 elif (not self.is_imx219) and self._subdev is not None and (self.frame_count % 12 == 0):
                     hw_exp = self._subdev.get_ctrl(V4L2_CID_EXPOSURE)
                     hw_again = self._subdev.get_ctrl(V4L2_CID_ANALOGUE_GAIN)
+                    hw_dgain = self._subdev.get_ctrl(V4L2_CID_DIGITAL_GAIN)
                     with self._lock:
                         if hw_exp is not None:
                             self.exposure = hw_exp
                         if hw_again is not None:
                             self.analogue_gain = hw_again
+                        if hw_dgain is not None:
+                            self.digital_gain = hw_dgain
 
                 with self._cond:
                     self.latest_jpeg = jpg_bytes
@@ -625,12 +679,15 @@ class CameraWorker:
                 keep_cal = self.settings.lsc_calibrated
                 self.settings = IspSettings(
                     black_level=self.default_black_level,
+                    dpc_strength=self.default_dpc_strength,
                     lsc_calibrated=keep_cal,
                 )
                 self.isp._awb_initialized = False
                 self.ae_enabled = True
+                self.ae_lock = False
                 self.ae_target = 0.24
                 self.ev_bias = 8
+                self.digital_gain = 256
                 if self.is_imx219:
                     self.exposure = 1600
                     self.vblank = 475
@@ -638,6 +695,13 @@ class CameraWorker:
                     if self.sw_ae:
                         self.sw_ae.target_luma = self.ae_target
                         self.sw_ae.sync_from_manual(self.exposure, self.vblank, self.analogue_gain)
+                else:
+                    self.exposure = 1420
+                    self.analogue_gain = 0
+                    self.vblank = 808
+                    if self.test_pattern != 0:
+                        self.test_pattern = 0
+                        self._pending_test_pattern = 0
                 if self._subdev is not None:
                     self._init_sensor_controls()
                 self._persist_unlocked()
@@ -714,16 +778,35 @@ class CameraWorker:
                         if self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, ag):
                             self.analogue_gain = ag
             else:
-                # VD66GY hardware AE / manual controls
+                # VD66GY hardware AE, AE lock, vblank, manual exposure/gains, and test pattern
                 if "ae" in payload:
                     self.ae_enabled = bool(payload["ae"])
+                    if not self.ae_enabled:
+                        self.ae_lock = False
                     if self._subdev is not None:
+                        if not self.ae_enabled:
+                            self._subdev.set_ctrl(V4L2_CID_3A_LOCK, 0)
                         self._subdev.set_ctrl(V4L2_CID_EXPOSURE_AUTO, 0 if self.ae_enabled else 1)
+                        if self.ae_enabled:
+                            self._subdev.set_ctrl(V4L2_CID_3A_LOCK, 1 if self.ae_lock else 0)
+                if "ae_lock" in payload:
+                    want_lock = bool(payload["ae_lock"]) and self.ae_enabled
+                    if self._subdev is None or self._subdev.set_ctrl(V4L2_CID_3A_LOCK, 1 if want_lock else 0):
+                        self.ae_lock = want_lock
                 if "ev_bias" in payload:
                     ev = max(0, min(16, int(payload["ev_bias"])))
                     self.ev_bias = ev
                     if self._subdev is not None:
                         self._subdev.set_ctrl(V4L2_CID_AUTO_EXPOSURE_BIAS, ev)
+                if "vblank" in payload:
+                    vb = max(110, min(64175, int(payload["vblank"])))
+                    if self._subdev is None or self._subdev.set_ctrl(V4L2_CID_VBLANK, vb):
+                        self.vblank = vb
+                if "test_pattern" in payload:
+                    tp = max(0, min(6, int(payload["test_pattern"])))
+                    if tp != self.test_pattern or self._pending_test_pattern is not None:
+                        self.test_pattern = tp
+                        self._pending_test_pattern = tp
                 if not self.ae_enabled and self._subdev is not None:
                     if "exposure" in payload:
                         exp = max(5, min(2093, int(payload["exposure"])))
@@ -733,6 +816,10 @@ class CameraWorker:
                         ag = max(0, min(28, int(payload["analogue_gain"])))
                         if self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, ag):
                             self.analogue_gain = ag
+                    if "digital_gain" in payload:
+                        dg = max(256, min(2048, int(payload["digital_gain"])))
+                        if self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, dg):
+                            self.digital_gain = dg
 
             self._persist_unlocked()
             return self.get_status_unlocked()
@@ -780,6 +867,7 @@ class CameraWorker:
             },
             "controls": {
                 "ae": self.ae_enabled,
+                "ae_lock": self.ae_lock,
                 "ae_mode": "Software AE" if self.is_imx219 else "Hardware AE",
                 "ae_target": round(self.ae_target, 2),
                 "ev_bias": self.ev_bias,
@@ -789,7 +877,13 @@ class CameraWorker:
                 "exposure_max": 5700 if self.is_imx219 else 2093,
                 "analogue_gain": self.analogue_gain,
                 "analogue_gain_max": 232 if self.is_imx219 else 28,
+                "digital_gain": self.digital_gain,
+                "digital_gain_min": 256,
+                "digital_gain_max": 2048,
                 "vblank": self.vblank,
+                "vblank_min": 32 if self.is_imx219 else 110,
+                "vblank_max": 5000 if self.is_imx219 else 12000,
+                "test_pattern": self.test_pattern,
                 "awb": self.settings.awb,
                 "hw_isp": self.hw_isp_enabled and self.hw_isp_available,
                 "r_gain": round(self.isp.awb_r if self.settings.awb else self.settings.r_gain, 3),

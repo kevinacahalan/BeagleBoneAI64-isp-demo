@@ -16,7 +16,7 @@ This document compares two custom open-source hardware ISP implementations built
   - **Works on 100% stock unmodified `sysfw.itb`** (survives OS/U-Boot/sysfw upgrades untouched!).
   - **22.5 KB total bare-metal Cortex-R5F ELF** (`8.2 KB` code+rodata, zero FreeRTOS, zero OpenVX/TIOVX — ~900× smaller than TI's ~20 MB Vision Apps firmware!).
   - Uses `MAIN_0_R5_0`'s factory-owned `VPAC_TC1` channels `204..205` (`UTC1 ch 0..1`) and a tiny non-cacheable shared-memory doorbell mailbox at `0xA2000000` (stock `5c00000.r5f` reserved memory, completely disjoint from C7x `0xAC000000` / `0x880000000`).
-  - Exposes the **exact same standard V4L2 M2M `/dev/videoN` API** (`RG10/GRBG → YUYV/UYVY`, `MMAP` & zero-copy `DMABUF`, standard V4L2 controls) as Option 1.
+  - Exposes the **exact same standard V4L2 M2M `/dev/videoN` API** (`RG10/BA10/GRBG → YUYV/UYVY/NV16`, `MMAP` & zero-copy `DMABUF`, standard V4L2 controls) as Option 1.
 
 Both hardware options produce **100% bit-for-bit SHA256 identical** full-resolution `1640×1232` images (`39744fb91eda270e31c512109454f344c05ba2be2c4d1706b2bf31609a982576`), run the VISS0 silicon in **~3.18–3.20 ms (~310 FPS)** at **~3% A72 CPU**, and deliver full-resolution **6×6 FlexCFA demosaicing + RAWFE black-level/WB + calibrated 3×3 IMX219 D65 CCM + 513-entry hardware sRGB gamma LUT + hardware YUYV 4:2:2 packing**.
 
@@ -158,10 +158,10 @@ All 8 stages combined execute on VISS0 silicon in **3.24 ms** (`~308 FPS` silico
 
 All five follow-on VPAC0 hardware ISP upgrades are implemented and verified on live BeagleBone AI-64 silicon across full reboots (`frames_ok > 3200, frames_err = 0, msc_ok > 3200, msc_err = 0`):
 
-1. **Dual-Camera Time-Shared VPAC0/VISS0 (CSI0 IMX219 + CSI1 ST VD66GY):**
-   - CSI1 (`1120×1360` 8-bit `GRBG`) now runs natively through `/dev/video2` alongside CSI0 (`1640×1232` 10-bit `RG10`) with zero-copy `DMABUF` input and independent per-context V4L2 controls & tuning drawers in the web UI.
-   - `RAWFE PWL3 WB1` scales 8-bit inputs by `4.0×` (`0..255 → 0..1020`) prior to OTF DPC, LSC, H3A, and WB2, giving VD66GY full `U13Q9` AWB gain headroom (`4×`) without saturation.
-   - Measured VISS0 silicon time for CSI1 VD66GY: **2.46 ms** (vs `46.8 ms` on A72 SW, boosting live dual-camera CSI1 FPS from `19.6 → 33.9–37.2 FPS` while CSI0 holds `30.9 FPS`).
+1. **Dual-Camera Time-Shared VPAC0/VISS0 (CSI0 IMX219 10-bit `RG10` + CSI1 ST VD66GY 10-bit `BA10`):**
+   - CSI1 (`1120×1360` **10-bit `BA10` / `SGRBG10_1X10`**, upgraded from 8-bit `GRBG` — both drivers still support 8-bit `GRBG` too) runs natively through `/dev/video2` alongside CSI0 (`1640×1232` 10-bit `RG10`) with zero-copy `DMABUF` input, true 10-bit VD66GY dark-calibration pedestal (`black_level=64`), lighter default VPAC OTF DPC (`15`, avoiding double-filtering on top of VD66GY's on-sensor Duster DPC), and independent per-context V4L2 controls & tuning drawers in the web UI.
+   - Measured VISS0 silicon time for 10-bit CSI1 VD66GY: **2.47 ms** (average dual-camera VISS0 `2.80 ms`, live dual-camera CSI1 `~31–38 FPS` while CSI0 holds `~30 FPS`, verified with `frames_ok > 6100, frames_err = 0, msc_ok > 6100, msc_err = 0`).
+   - Also exposed VD66GY on-sensor controls in `tools/dual_cam_web/`: **AE Lock** (`V4L2_CID_3A_LOCK` bit 0 via `VIDIOC_S_EXT_CTRLS`), live **Vertical Blanking / Frame Rate** (`V4L2_CID_VBLANK`, verified `vblank=2500 → 33.2 FPS`, `6000 → 17.3 FPS`), **Manual Digital Gain** (`V4L2_CID_DIGITAL_GAIN`, `1.00×..8.00×`), and **Sensor Test Pattern** (`V4L2_CID_TEST_PATTERN`, `0..6` with clean capture-stream stop/start and verified SMPTE Vertical Color Bars through VPAC0).
 2. **One-Click Flat-Field 2D LSC Calibration (`VPAC_CID_LSC_TABLE`, `0x00981905`):**
    - `POST /api/calibrate_lsc/<cam_id>` captures a live raw Bayer frame, computes a per-phase (`R, Gr, Gb, B`) 64×64 Q8+1 gain mesh (`struct vpac_lsc_table`, 3088 bytes), uploads it via `VIDIOC_S_EXT_CTRLS`, and smoothly blends it by `lsc_strength` (`0–100%`).
    - Verified on CSI1 uniform ceiling: corner ratio `0.751 → 0.983`, R/G color-shading std `5.25 → 1.61` (`-69%`), B/G std `4.24 → 1.52` (`-64%`).

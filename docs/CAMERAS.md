@@ -37,9 +37,9 @@ sudo reboot
 [`tools/dual_cam_web/`](../tools/dual_cam_web/) provides a lightweight Python/OpenCV live streaming server with:
 
 - Automatic `media-ctl` topology discovery (independent of `/dev/videoN` probe order) and zero-copy V4L2 MMAP capture
-- Side-by-side live MJPEG streaming for **CSI0 IMX219** (`1640×1232` 10-bit `RG10`) and **CSI1 VD66GY** (`1120×1360` 8-bit `GRBG`)
-- Proper Bayer demosaicing (`RGGB` / `GRBG`), black-level subtraction, sRGB gamma LUT, and smoothed gray-world AWB with manual R/B gain overrides
-- Software auto-exposure (exposure + vblank + analog/digital gain) for IMX219 and hardware auto-exposure + EV bias controls for VD66GY
+- Side-by-side live MJPEG streaming for **CSI0 IMX219** (`1640×1232` 10-bit `RG10`) and **CSI1 VD66GY** (`1120×1360` 10-bit `BA10`) through TI **VPAC0 VISS0 + MSC0 + H3A** hardware ISP (with A72 software fallback)
+- Full hardware Bayer demosaicing (`RGGB` / `GRBG`), 10-bit black-level subtraction (`64`), 2D flat-field LSC calibration, NSF4V denoise, GLBCE WDR, FCP EE sharpening, sRGB gamma LUT, and hardware H3A AWB with manual R/B gain overrides
+- Software auto-exposure (exposure + vblank + analog/digital gain) for IMX219 and hardware auto-exposure, EV bias, **AE Lock**, **Vertical Blanking / FPS**, **Manual Digital Gain**, and **Sensor Test Pattern** controls for VD66GY
 - Full-resolution lossless PNG snapshots (`/snapshot/csi0`, `/snapshot/csi1`) and live JSON telemetry (`/api/status`)
 
 Install dependencies and launch:

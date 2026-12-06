@@ -150,6 +150,35 @@ class v4l2_control(ctypes.Structure):
     ]
 
 
+class _v4l2_ext_control_val(ctypes.Union):
+    _fields_ = [
+        ("value", ctypes.c_int32),
+        ("value64", ctypes.c_int64),
+        ("ptr", ctypes.c_void_p),
+    ]
+
+
+class v4l2_ext_control(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("reserved2", ctypes.c_uint32 * 1),
+        ("v", _v4l2_ext_control_val),
+    ]
+
+
+class v4l2_ext_controls(ctypes.Structure):
+    _fields_ = [
+        ("which", ctypes.c_uint32),
+        ("count", ctypes.c_uint32),
+        ("error_idx", ctypes.c_uint32),
+        ("request_fd", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32 * 1),
+        ("controls", ctypes.POINTER(v4l2_ext_control)),
+    ]
+
+
 class v4l2_exportbuffer(ctypes.Structure):
     _fields_ = [
         ("type", ctypes.c_uint32),
@@ -172,13 +201,17 @@ VIDIOC_STREAMON = _IOW("V", 18, ctypes.c_int)
 VIDIOC_STREAMOFF = _IOW("V", 19, ctypes.c_int)
 VIDIOC_G_CTRL = _IOWR("V", 27, v4l2_control)
 VIDIOC_S_CTRL = _IOWR("V", 28, v4l2_control)
+VIDIOC_G_EXT_CTRLS = _IOWR("V", 71, v4l2_ext_controls)
+VIDIOC_S_EXT_CTRLS = _IOWR("V", 72, v4l2_ext_controls)
 
 # Standard V4L2 subdev control IDs used by imx219 and vd56g3/vd66gy
 V4L2_CID_EXPOSURE = 0x00980911
 V4L2_CID_EXPOSURE_AUTO = 0x009A0901
 V4L2_CID_AUTO_EXPOSURE_BIAS = 0x009A0913
+V4L2_CID_3A_LOCK = 0x009A091B
 V4L2_CID_VBLANK = 0x009E0901
 V4L2_CID_ANALOGUE_GAIN = 0x009E0903
+V4L2_CID_TEST_PATTERN = 0x009F0903
 V4L2_CID_DIGITAL_GAIN = 0x009F0905
 
 
@@ -297,12 +330,27 @@ class SubdevControls:
             fcntl.ioctl(self.fd, VIDIOC_G_CTRL, ctrl)
             return int(ctrl.value)
         except OSError:
+            pass
+        ec = v4l2_ext_control(id=cid)
+        ecs = v4l2_ext_controls(which=0, count=1, controls=ctypes.pointer(ec))
+        try:
+            fcntl.ioctl(self.fd, VIDIOC_G_EXT_CTRLS, ecs)
+            return int(ec.v.value)
+        except OSError:
             return None
 
     def set_ctrl(self, cid: int, value: int) -> bool:
         ctrl = v4l2_control(id=cid, value=int(value))
         try:
             fcntl.ioctl(self.fd, VIDIOC_S_CTRL, ctrl)
+            return True
+        except OSError:
+            pass
+        ec = v4l2_ext_control(id=cid)
+        ec.v.value = int(value)
+        ecs = v4l2_ext_controls(which=0, count=1, controls=ctypes.pointer(ec))
+        try:
+            fcntl.ioctl(self.fd, VIDIOC_S_EXT_CTRLS, ecs)
             return True
         except OSError:
             return False

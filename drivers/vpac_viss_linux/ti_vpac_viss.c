@@ -453,13 +453,14 @@ static void vpac_viss_job_work(struct work_struct *work)
 	src_pa = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 0);
 	dst_pa = vb2_dma_contig_plane_dma_addr(&dst_vb->vb2_buf, 0);
 
-	if (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8)
+	if (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8 || ctx->in_fourcc == V4L2_PIX_FMT_SGRBG10)
 		vpac_viss_params_default_vd66gy(&p, ctx->width, ctx->height);
 	else
 		vpac_viss_params_default_imx219(&p, ctx->width, ctx->height);
 	p.in_stride = ctx->in_bytesperline;
 	p.out_stride = ctx->out_bytesperline;
-	p.in_bayer = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ?
+	p.in_bayer = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8 ||
+		      ctx->in_fourcc == V4L2_PIX_FMT_SGRBG10) ?
 		     VPAC_BAYER_GRBG : VPAC_BAYER_RGGB;
 	p.in_bits = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ? 8 : 10;
 	p.out_fmt = (ctx->out_fourcc == V4L2_PIX_FMT_UYVY) ?
@@ -796,6 +797,10 @@ static int vpac_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc 
 		return 0;
 	}
 	if (f->index == 1) {
+		f->pixelformat = V4L2_PIX_FMT_SGRBG10;
+		return 0;
+	}
+	if (f->index == 2) {
 		f->pixelformat = V4L2_PIX_FMT_SGRBG8;
 		return 0;
 	}
@@ -844,7 +849,9 @@ static int vpac_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	u32 bpp;
 
 	if (is_out) {
-		if (fourcc != V4L2_PIX_FMT_SRGGB10 && fourcc != V4L2_PIX_FMT_SGRBG8)
+		if (fourcc != V4L2_PIX_FMT_SRGGB10 &&
+		    fourcc != V4L2_PIX_FMT_SGRBG10 &&
+		    fourcc != V4L2_PIX_FMT_SGRBG8)
 			fourcc = V4L2_PIX_FMT_SRGGB10;
 		bpp = (fourcc == V4L2_PIX_FMT_SGRBG8) ? 1 : 2;
 	} else {

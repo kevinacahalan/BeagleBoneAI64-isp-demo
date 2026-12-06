@@ -246,6 +246,10 @@
               <input type="checkbox" id="ae-csi1" checked />
               <span>Hardware auto exposure</span>
             </label>
+            <label class="toggle" id="wrap-aelock-csi1">
+              <input type="checkbox" id="aelock-csi1" />
+              <span>Lock AE</span>
+            </label>
             <label class="toggle">
               <input type="checkbox" id="awb-csi1" checked />
               <span>Auto white balance</span>
@@ -275,6 +279,29 @@
             <label class="slider-ctrl" id="wrap-gain-csi1">
               <span class="slider-head"><span>Analogue gain</span><output id="val-gain-csi1">0</output></span>
               <input type="range" id="gain-csi1" min="0" max="28" step="1" value="0" disabled />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-dgain-csi1">
+              <span class="slider-head"><span>Digital gain</span><output id="val-dgain-csi1">1.00×</output></span>
+              <input type="range" id="dgain-csi1" min="256" max="2048" step="16" value="256" disabled />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-vblank-csi1">
+              <span class="slider-head"><span>Vertical blanking (FPS)</span><output id="val-vblank-csi1">808</output></span>
+              <input type="range" id="vblank-csi1" min="110" max="12000" step="20" value="808" />
+            </label>
+
+            <label class="slider-ctrl select-ctrl" id="wrap-testpat-csi1">
+              <span class="slider-head"><span>Sensor test pattern</span><output id="val-testpat-csi1">Live</output></span>
+              <select id="testpat-csi1">
+                <option value="0">Disabled (Live Sensor)</option>
+                <option value="1">Solid Color</option>
+                <option value="2">Vertical Color Bars</option>
+                <option value="3">Horizontal Gray Scale</option>
+                <option value="4">Vertical Gray Scale</option>
+                <option value="5">Diagonal Gray Scale</option>
+                <option value="6">Pseudo Random</option>
+              </select>
             </label>
 
             <label class="slider-ctrl">
@@ -347,8 +374,8 @@
             </label>
 
             <label class="slider-ctrl" id="wrap-dpc-csi1">
-              <span class="slider-head"><span>Defect Pixel (OTF DPC)</span><output id="val-dpc-csi1">50</output></span>
-              <input type="range" id="dpc-csi1" min="0" max="100" step="1" value="50" />
+              <span class="slider-head"><span>Defect Pixel (OTF DPC)</span><output id="val-dpc-csi1">15</output></span>
+              <input type="range" id="dpc-csi1" min="0" max="100" step="1" value="15" />
             </label>
 
             <label class="slider-ctrl" id="wrap-sat-csi1">
@@ -362,8 +389,8 @@
             </label>
 
             <label class="slider-ctrl" id="wrap-blvl-csi1">
-              <span class="slider-head"><span>Black Level (RAWFE)</span><output id="val-blvl-csi1">0</output></span>
-              <input type="range" id="blvl-csi1" min="0" max="128" step="1" value="0" />
+              <span class="slider-head"><span>Black Level (RAWFE)</span><output id="val-blvl-csi1">64</output></span>
+              <input type="range" id="blvl-csi1" min="0" max="128" step="1" value="64" />
             </label>
           </div>
         </div>

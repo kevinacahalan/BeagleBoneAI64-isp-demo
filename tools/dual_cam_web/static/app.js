@@ -133,6 +133,7 @@
   // Bind CSI1 (VD66GY)
   bindVpacDrawer("csi1");
   bindCheckbox("csi1", "ae-csi1", "ae");
+  bindCheckbox("csi1", "aelock-csi1", "ae_lock");
   bindCheckbox("csi1", "awb-csi1", "awb");
   bindCheckbox("csi1", "fliph-csi1", "flip_h");
   bindCheckbox("csi1", "flipv-csi1", "flip_v");
@@ -149,6 +150,28 @@
   );
   bindSlider("csi1", "exp-csi1", "val-exp-csi1", "exposure", (v) => `${v}`, parseInt);
   bindSlider("csi1", "gain-csi1", "val-gain-csi1", "analogue_gain", (v) => `${v}`, parseInt);
+  bindSlider("csi1", "dgain-csi1", "val-dgain-csi1", "digital_gain", (v) => `${(v / 256).toFixed(2)}×`, parseInt);
+  bindSlider(
+    "csi1",
+    "vblank-csi1",
+    "val-vblank-csi1",
+    "vblank",
+    (v) => {
+      const nomFps = 160800000 / (1236 * (1360 + v));
+      return `${v} (~${nomFps.toFixed(0)} fps)`;
+    },
+    parseInt
+  );
+  const tpEl = document.getElementById("testpat-csi1");
+  if (tpEl) {
+    tpEl.addEventListener("focus", () => activeInputs.add("testpat-csi1"));
+    tpEl.addEventListener("blur", () => activeInputs.delete("testpat-csi1"));
+    tpEl.addEventListener("change", () => {
+      const v = parseInt(tpEl.value, 10);
+      postControl("csi1", { test_pattern: v });
+      showToast(v === 0 ? "CSI1: Live sensor feed" : `CSI1: Test pattern -> ${tpEl.options[tpEl.selectedIndex].text}`);
+    });
+  }
   bindSlider("csi1", "gamma-csi1", "val-gamma-csi1", "gamma", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi1", "rgain-csi1", "val-rgain-csi1", "r_gain", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi1", "bgain-csi1", "val-bgain-csi1", "b_gain", (v) => v.toFixed(2), parseFloat);
@@ -174,8 +197,18 @@
       const key = btn.dataset.vpacPreset;
       const preset = VPAC_PRESETS[key];
       if (!preset) return;
-      const black_level = camId === "csi0" ? 64 : 0;
-      postControl(camId, { ...preset, black_level });
+      // Both IMX219 (CSI0) and VD66GY (CSI1) run in 10-bit with black_level=64;
+      // VD66GY has on-sensor Duster DPC, so use lighter VPAC OTF DPC on CSI1.
+      const black_level = 64;
+      const dpc_strength =
+        camId === "csi1"
+          ? key === "balanced"
+            ? 15
+            : key === "lowlight"
+              ? 30
+              : 0
+          : preset.dpc_strength;
+      postControl(camId, { ...preset, black_level, dpc_strength });
       showToast(`${camId.toUpperCase()}: Applied VPAC preset (${btn.textContent})`);
     });
   });
@@ -264,9 +297,14 @@
           : `VPAC0/VISS0 (${vissS} ms)`;
       }
       const h3aTag = cam.h3a_active ? "H3A HW" : "SW stats";
-      const aeTag = cam.controls.ae ? cam.controls.ae_mode : "Manual exp";
+      const aeTag = cam.controls.ae
+        ? cam.controls.ae_lock
+          ? `${cam.controls.ae_mode} (Locked)`
+          : cam.controls.ae_mode
+        : "Manual exp";
       const wbTag = cam.controls.awb ? "AWB" : "Manual WB";
-      chip.textContent = `${ispTag} | ${h3aTag} | ${aeTag} | ${wbTag} | #${cam.frame_count}`;
+      const tpTag = cam.controls.test_pattern > 0 ? " | TEST PAT" : "";
+      chip.textContent = `${ispTag} | ${h3aTag} | ${aeTag} | ${wbTag}${tpTag} | #${cam.frame_count}`;
     } else {
       chip.textContent = "Initializing sensor…";
     }
@@ -282,7 +320,11 @@
       document.getElementById(`isp-${camId}`).textContent = `${cam.proc_ms.toFixed(1)} ms`;
     }
     document.getElementById(`expread-${camId}`).textContent = `${cam.controls.exposure}`;
-    document.getElementById(`gainread-${camId}`).textContent = `${cam.controls.analogue_gain}`;
+    const dgain = cam.controls.digital_gain || 256;
+    document.getElementById(`gainread-${camId}`).textContent =
+      camId === "csi1" && dgain > 256
+        ? `${cam.controls.analogue_gain} / ${(dgain / 256).toFixed(2)}×`
+        : `${cam.controls.analogue_gain}`;
 
     const aeEl = document.getElementById(`ae-${camId}`);
     const awbEl = document.getElementById(`awb-${camId}`);
@@ -358,6 +400,24 @@
       setDisabled("evbias-csi1", "wrap-evbias-csi1", !cam.controls.ae);
       const ev = cam.controls.ev_bias_stops;
       updateSliderValue("evbias-csi1", "val-evbias-csi1", cam.controls.ev_bias, `${ev >= 0 ? "+" : ""}${ev.toFixed(1)} EV`);
+
+      const lockEl = document.getElementById("aelock-csi1");
+      if (lockEl) lockEl.checked = !!cam.controls.ae_lock;
+      setDisabled("aelock-csi1", "wrap-aelock-csi1", !cam.controls.ae);
+
+      setDisabled("dgain-csi1", "wrap-dgain-csi1", cam.controls.ae);
+      const dg = cam.controls.digital_gain || 256;
+      updateSliderValue("dgain-csi1", "val-dgain-csi1", dg, `${(dg / 256).toFixed(2)}×`);
+
+      const vb = cam.controls.vblank || 808;
+      const nomFps = 160800000 / (1236 * (1360 + vb));
+      updateSliderValue("vblank-csi1", "val-vblank-csi1", vb, `${vb} (~${nomFps.toFixed(0)} fps)`);
+
+      const tp = cam.controls.test_pattern || 0;
+      const tpSel = document.getElementById("testpat-csi1");
+      const tpOut = document.getElementById("val-testpat-csi1");
+      if (tpSel && !activeInputs.has("testpat-csi1")) tpSel.value = String(tp);
+      if (tpOut) tpOut.textContent = tp === 0 ? "Live" : `Pat #${tp}`;
     }
 
     updateSliderValue(`exp-${camId}`, `val-exp-${camId}`, cam.controls.exposure, `${cam.controls.exposure}`);

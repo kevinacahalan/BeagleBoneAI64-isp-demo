@@ -479,6 +479,15 @@ body {
   cursor: pointer;
 }
 
+.toggle.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.toggle.is-disabled input[type="checkbox"] {
+  cursor: not-allowed;
+}
+
 .reset-btn {
   margin-left: auto;
   appearance: none;
@@ -534,6 +543,22 @@ body {
 
 .slider-ctrl input[type="range"]:disabled {
   cursor: not-allowed;
+}
+
+.select-ctrl select {
+  width: 100%;
+  background: var(--bg-control);
+  color: var(--text-primary);
+  border: 1px solid var(--border-hairline);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.select-ctrl select:hover {
+  border-color: var(--cam-accent);
 }
 
 .toast {
