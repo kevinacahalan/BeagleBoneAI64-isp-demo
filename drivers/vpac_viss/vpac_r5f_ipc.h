@@ -13,10 +13,12 @@
 
 #define VPAC_R5F_SHM_PHYS      0xA2000000ULL
 #define VPAC_R5F_SHM_SIZE      0x00010000U /* 64 KB mapped by Linux frontend */
-#define VPAC_R5F_DMA_OFF       0x00001000U /* R5F-owned UDMA rings & TR9 descs */
+#define VPAC_R5F_DMA_OFF       0x00001000U /* R5F-owned UDMA rings & TR9 descs (12 KB) */
+#define VPAC_R5F_LSC_OFF       0x00004000U /* Custom 2D Flat-Field LSC table (4 KB) */
+#define VPAC_R5F_H3A_OFF       0x00005000U /* Hardware H3A AE/AWB stats buffer (12 KB) */
 
 #define VPAC_R5F_MAGIC         0x56504143U /* "VPAC" */
-#define VPAC_R5F_VERSION       1U
+#define VPAC_R5F_VERSION       2U
 
 #define VPAC_R5F_STATE_BOOTING 0U
 #define VPAC_R5F_STATE_READY   1U
@@ -26,6 +28,7 @@
 #define VPAC_R5F_CMD_NOP       0U
 #define VPAC_R5F_CMD_FRAME     1U
 #define VPAC_R5F_CMD_SHUTDOWN  2U
+#define VPAC_R5F_CMD_MSC       3U
 
 struct vpac_r5f_shm {
 	/* R5F -> A72 boot status */
@@ -38,7 +41,9 @@ struct vpac_r5f_shm {
 	viss_u32 utc_out_ch;
 	viss_u32 cq_in_ring;
 	viss_u32 cq_out_ring;
-	viss_u32 rsv0[3];
+	viss_u32 utc_msc_in_ch;
+	viss_u32 utc_msc_out_ch;
+	viss_u32 rsv0;
 
 	/* A72 -> R5F job request (written BEFORE cmd_seq++) */
 	viss_u32 cmd;
@@ -46,6 +51,7 @@ struct vpac_r5f_shm {
 	viss_u64 src_pa;
 	viss_u64 dst_pa;
 	struct vpac_viss_params params;
+	struct vpac_msc_params  msc_params;
 
 	/* R5F -> A72 completion (written BEFORE ack_seq = cmd_seq) */
 	viss_u32 ack_seq;

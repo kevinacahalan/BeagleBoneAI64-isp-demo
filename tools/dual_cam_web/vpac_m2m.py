@@ -44,7 +44,19 @@ VPAC_CID_NSF4_STRENGTH = VPAC_CID_BASE + 0   # 0..100 Spatial Denoise (NSF4V)
 VPAC_CID_DPC_STRENGTH = VPAC_CID_BASE + 1    # 0..100 Defect Pixel (OTF DPC)
 VPAC_CID_LSC_STRENGTH = VPAC_CID_BASE + 2    # 0..100 Lens Shading (RAWFE LSC)
 VPAC_CID_GLBCE_STRENGTH = VPAC_CID_BASE + 3  # 0..100 Local WDR Contrast (GLBCE)
-VPAC_CID_CCM_ENABLE = VPAC_CID_BASE + 4      # 0..1   IMX219 D65 3x3 CCM
+VPAC_CID_CCM_ENABLE = VPAC_CID_BASE + 4      # 0..1   Color Correction Matrix
+VPAC_CID_LSC_TABLE = VPAC_CID_BASE + 5       # U8[3088] Custom 2D Flat-Field LSC
+VPAC_CID_H3A_STATS = VPAC_CID_BASE + 6       # U8[400]  Hardware H3A 8x6 AE/AWB stats
+
+VPAC_LSC_MAGIC = 0x4C534331
+VPAC_LSC_MAX_ENTRIES = 768
+VPAC_LSC_TABLE_BYTES = 16 + VPAC_LSC_MAX_ENTRIES * 4  # 3088 bytes
+
+VPAC_H3A_MAGIC = 0x48334131
+VPAC_H3A_COLS = 8
+VPAC_H3A_ROWS = 6
+VPAC_H3A_PAXELS = VPAC_H3A_COLS * VPAC_H3A_ROWS
+VPAC_H3A_STATS_BYTES = 16 + VPAC_H3A_PAXELS * 8       # 400 bytes
 
 
 def _fourcc(s: str) -> int:
@@ -165,10 +177,51 @@ class v4l2_buffer(ctypes.Structure):
     ]
 
 
+class v4l2_exportbuffer(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("index", ctypes.c_uint32),
+        ("plane", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("fd", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32 * 11),
+    ]
+
+
 class v4l2_control(ctypes.Structure):
     _fields_ = [
         ("id", ctypes.c_uint32),
         ("value", ctypes.c_int32),
+    ]
+
+
+class _ext_ctrl_val(ctypes.Union):
+    _fields_ = [
+        ("value", ctypes.c_int32),
+        ("value64", ctypes.c_int64),
+        ("ptr", ctypes.c_void_p),
+    ]
+
+
+class v4l2_ext_control(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("reserved2", ctypes.c_uint32),
+        ("u", _ext_ctrl_val),
+    ]
+
+
+class v4l2_ext_controls(ctypes.Structure):
+    _fields_ = [
+        ("which", ctypes.c_uint32),
+        ("count", ctypes.c_uint32),
+        ("error_idx", ctypes.c_uint32),
+        ("request_fd", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+        ("controls", ctypes.POINTER(v4l2_ext_control)),
     ]
 
 
@@ -177,13 +230,16 @@ VIDIOC_S_FMT = _IOWR(ord("V"), 5, ctypes.sizeof(v4l2_format))
 VIDIOC_REQBUFS = _IOWR(ord("V"), 8, ctypes.sizeof(v4l2_requestbuffers))
 VIDIOC_QUERYBUF = _IOWR(ord("V"), 9, ctypes.sizeof(v4l2_buffer))
 VIDIOC_QBUF = _IOWR(ord("V"), 15, ctypes.sizeof(v4l2_buffer))
+VIDIOC_EXPBUF = _IOWR(ord("V"), 16, ctypes.sizeof(v4l2_exportbuffer))
 VIDIOC_DQBUF = _IOWR(ord("V"), 17, ctypes.sizeof(v4l2_buffer))
 VIDIOC_STREAMON = _IOW(ord("V"), 18, ctypes.sizeof(ctypes.c_int))
 VIDIOC_STREAMOFF = _IOW(ord("V"), 19, ctypes.sizeof(ctypes.c_int))
 VIDIOC_S_CTRL = _IOWR(ord("V"), 28, ctypes.sizeof(v4l2_control))
+VIDIOC_G_EXT_CTRLS = _IOWR(ord("V"), 71, ctypes.sizeof(v4l2_ext_controls))
+VIDIOC_S_EXT_CTRLS = _IOWR(ord("V"), 72, ctypes.sizeof(v4l2_ext_controls))
 
 
-def find_vpac_m2m_device(driver_prefix: str = "ti-vpac-") -> Optional[Tuple[str, str, str]]:
+def find_vpac_m2m_device(driver_prefix: str = "ti-vpac-viss") -> Optional[Tuple[str, str, str]]:
     """Return (dev_path, driver, card) for the first matching VPAC VISS M2M node."""
     for path in sorted(glob.glob("/dev/video*")):
         try:
@@ -205,6 +261,11 @@ def find_vpac_m2m_device(driver_prefix: str = "ti-vpac-") -> Optional[Tuple[str,
     return None
 
 
+def find_vpac_msc_device() -> Optional[Tuple[str, str, str]]:
+    """Return (dev_path, driver, card) for the TI VPAC0 MSC0 Hardware Scaler node."""
+    return find_vpac_m2m_device(driver_prefix="ti-vpac-msc")
+
+
 class VpacVissM2M:
     """Zero-extra-dependency V4L2 M2M wrapper for hardware VPAC0/VISS0 ISP."""
 
@@ -217,6 +278,7 @@ class VpacVissM2M:
         out_fourcc: str = "YUYV",
         dmabuf_in: bool = False,
         dmabuf_count: int = 4,
+        export_cap_dmabuf: bool = False,
     ):
         if dev_path is None:
             found = find_vpac_m2m_device()
@@ -232,6 +294,7 @@ class VpacVissM2M:
         self.in_fourcc = in_fourcc
         self.out_fourcc = out_fourcc
         self.dmabuf_in = dmabuf_in
+        self.cap_dmabuf_fd: int = -1
         self.fd = os.open(dev_path, os.O_RDWR)
 
         cap = v4l2_capability()
@@ -254,6 +317,15 @@ class VpacVissM2M:
         else:
             self._out_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_OUTPUT)
         self._cap_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+
+        if export_cap_dmabuf:
+            eb = v4l2_exportbuffer()
+            eb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+            eb.index = 0
+            eb.plane = 0
+            eb.flags = os.O_CLOEXEC | os.O_RDWR
+            fcntl.ioctl(self.fd, VIDIOC_EXPBUF, eb)
+            self.cap_dmabuf_fd = int(eb.fd)
 
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
@@ -307,6 +379,61 @@ class VpacVissM2M:
         c = v4l2_control(id=cid, value=ival)
         fcntl.ioctl(self.fd, VIDIOC_S_CTRL, c)
         self._ctrl_cache[cid] = ival
+
+    def set_ext_bytes(self, cid: int, data: bytes) -> None:
+        buf = ctypes.create_string_buffer(data, len(data))
+        ec = v4l2_ext_control()
+        ec.id = cid
+        ec.size = len(data)
+        ec.u.ptr = ctypes.cast(buf, ctypes.c_void_p).value
+        ecs = v4l2_ext_controls()
+        ecs.which = 0
+        ecs.count = 1
+        ecs.controls = ctypes.pointer(ec)
+        fcntl.ioctl(self.fd, VIDIOC_S_EXT_CTRLS, ecs)
+
+    def get_ext_bytes(self, cid: int, size: int) -> bytes:
+        buf = ctypes.create_string_buffer(size)
+        ec = v4l2_ext_control()
+        ec.id = cid
+        ec.size = size
+        ec.u.ptr = ctypes.cast(buf, ctypes.c_void_p).value
+        ecs = v4l2_ext_controls()
+        ecs.which = 0
+        ecs.count = 1
+        ecs.controls = ctypes.pointer(ec)
+        fcntl.ioctl(self.fd, VIDIOC_G_EXT_CTRLS, ecs)
+        return buf.raw
+
+    def set_lsc_table(self, table_bytes: Optional[bytes]) -> None:
+        """Upload a 3088-byte custom 2D flat-field LSC table, or None to revert to radial."""
+        if table_bytes is None:
+            payload = bytes(VPAC_LSC_TABLE_BYTES)
+        else:
+            if len(table_bytes) != VPAC_LSC_TABLE_BYTES:
+                raise ValueError(f"Expected {VPAC_LSC_TABLE_BYTES} bytes, got {len(table_bytes)}")
+            payload = table_bytes
+        self.set_ext_bytes(VPAC_CID_LSC_TABLE, payload)
+
+    def get_h3a_stats(self) -> Optional[dict]:
+        """Read latest hardware VISS0 H3A 8x6 AE/AWB paxel statistics (0% A72 CPU!)."""
+        raw = self.get_ext_bytes(VPAC_CID_H3A_STATS, VPAC_H3A_STATS_BYTES)
+        magic, cols, rows, blk_per_win, in_bits, frame_seq = struct.unpack_from("<IHHHHI", raw, 0)
+        if magic != VPAC_H3A_MAGIC or cols != VPAC_H3A_COLS or rows != VPAC_H3A_ROWS:
+            return None
+        vals = struct.unpack_from(f"<{VPAC_H3A_PAXELS * 4}H", raw, 16)
+        paxels = [
+            (vals[i * 4], vals[i * 4 + 1], vals[i * 4 + 2], vals[i * 4 + 3])
+            for i in range(VPAC_H3A_PAXELS)
+        ]
+        return {
+            "cols": cols,
+            "rows": rows,
+            "blk_per_win": blk_per_win,
+            "in_bits": in_bits,
+            "frame_seq": frame_seq,
+            "paxels": paxels,  # list of (r_avg, g_avg, b_avg, unsat) in 10-bit [0..1023]
+        }
 
     def set_isp_params(
         self,
@@ -409,6 +536,9 @@ class VpacVissM2M:
             if mm is not None:
                 mm.close()
                 setattr(self, attr, None)
+        if getattr(self, "cap_dmabuf_fd", -1) >= 0:
+            os.close(self.cap_dmabuf_fd)
+            self.cap_dmabuf_fd = -1
         if getattr(self, "fd", -1) >= 0:
             os.close(self.fd)
             self.fd = -1
@@ -418,6 +548,279 @@ class VpacVissM2M:
 
     def __exit__(self, *args):
         self.close()
+
+
+class VpacMscM2M:
+    """Zero-copy V4L2 M2M wrapper for TI VPAC0 MSC0 5-tap 32-phase Hardware Scaler.
+
+    Supports NV12 -> NV12 and GREY -> GREY scaling (1/4x .. 1x) with optional
+    DMABUF input directly from VpacVissM2M(out_fourcc='NV12', export_cap_dmabuf=True).
+    """
+
+    def __init__(
+        self,
+        dev_path: Optional[str] = None,
+        in_width: int = 1640,
+        in_height: int = 1232,
+        out_width: int = 820,
+        out_height: int = 616,
+        fourcc: str = "NV12",
+        in_fourcc: Optional[str] = None,
+        out_fourcc: Optional[str] = None,
+        dmabuf_in: bool = True,
+    ):
+        if dev_path is None:
+            found = find_vpac_msc_device()
+            if found is None:
+                raise RuntimeError("No TI VPAC MSC0 V4L2 M2M device found (/dev/video*)")
+            dev_path, self.driver, self.card = found
+        else:
+            self.driver = ""
+            self.card = ""
+        self.dev_path = dev_path
+        self.in_width = in_width
+        self.in_height = in_height
+        self.out_width = out_width
+        self.out_height = out_height
+        self.in_fourcc = in_fourcc or fourcc
+        self.out_fourcc = out_fourcc or fourcc
+        self.fourcc = self.out_fourcc
+        self.dmabuf_in = dmabuf_in
+        self.fd = os.open(dev_path, os.O_RDWR)
+
+        cap = v4l2_capability()
+        fcntl.ioctl(self.fd, VIDIOC_QUERYCAP, cap)
+        self.driver = cap.driver.decode("ascii", errors="ignore")
+        self.card = cap.card.decode("ascii", errors="ignore")
+
+        self.in_size = self._set_fmt(V4L2_BUF_TYPE_VIDEO_OUTPUT, in_width, in_height, self.in_fourcc)
+        self.out_size = self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE, out_width, out_height, self.out_fourcc)
+
+        if dmabuf_in:
+            req = v4l2_requestbuffers()
+            req.count = 1
+            req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+            req.memory = V4L2_MEMORY_DMABUF
+            fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+            if req.count < 1:
+                raise RuntimeError("MSC REQBUFS DMABUF failed on OUTPUT queue")
+            self._out_mm = None
+        else:
+            self._out_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_OUTPUT)
+        self._cap_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+
+        fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
+        fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
+        self._streaming = True
+
+    def _set_fmt(self, buf_type: int, w: int, h: int, fourcc: str) -> int:
+        fmt = v4l2_format()
+        fmt.type = buf_type
+        fmt.fmt.pix.width = w
+        fmt.fmt.pix.height = h
+        fmt.fmt.pix.pixelformat = _fourcc(fourcc)
+        fmt.fmt.pix.field = V4L2_FIELD_NONE
+        fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt)
+        if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE:
+            self.out_width = int(fmt.fmt.pix.width)
+            self.out_height = int(fmt.fmt.pix.height)
+        return int(fmt.fmt.pix.sizeimage)
+
+    def _alloc_and_map(self, buf_type: int) -> mmap.mmap:
+        req = v4l2_requestbuffers()
+        req.count = 1
+        req.type = buf_type
+        req.memory = V4L2_MEMORY_MMAP
+        if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE:
+            req.flags = V4L2_MEMORY_FLAG_NON_COHERENT
+        try:
+            fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+        except OSError:
+            req.flags = 0
+            fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
+        if req.count < 1:
+            raise RuntimeError(f"MSC REQBUFS failed for type {buf_type}")
+
+        buf = v4l2_buffer()
+        buf.type = buf_type
+        buf.memory = V4L2_MEMORY_MMAP
+        buf.index = 0
+        fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, buf)
+        return mmap.mmap(
+            self.fd,
+            buf.length,
+            mmap.MAP_SHARED,
+            mmap.PROT_READ | mmap.PROT_WRITE,
+            offset=buf.m.offset,
+        )
+
+    def scale_dmabuf(self, dmabuf_fd: int, timeout_s: float = 1.0) -> mmap.mmap:
+        """Zero-copy scale from an exported DMABUF fd; returns mapped capture buffer."""
+        obuf = v4l2_buffer()
+        obuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+        obuf.memory = V4L2_MEMORY_DMABUF
+        obuf.index = 0
+        obuf.m.fd = dmabuf_fd
+        obuf.bytesused = self.in_size
+        obuf.length = self.in_size
+
+        cbuf = v4l2_buffer()
+        cbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+        cbuf.memory = V4L2_MEMORY_MMAP
+        cbuf.index = 0
+
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, obuf)
+
+        r, _, _ = select.select([self.fd], [], [], timeout_s)
+        if not r:
+            raise TimeoutError("VPAC MSC0 M2M DMABUF timeout")
+
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+        return self._cap_mm
+
+    def scale_bytes(self, src_bytes: bytes, timeout_s: float = 1.0) -> bytes:
+        self._out_mm.seek(0)
+        self._out_mm.write(src_bytes[: self.in_size])
+
+        obuf = v4l2_buffer()
+        obuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+        obuf.memory = V4L2_MEMORY_MMAP
+        obuf.index = 0
+        obuf.bytesused = self.in_size
+
+        cbuf = v4l2_buffer()
+        cbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+        cbuf.memory = V4L2_MEMORY_MMAP
+        cbuf.index = 0
+
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, obuf)
+
+        r, _, _ = select.select([self.fd], [], [], timeout_s)
+        if not r:
+            raise TimeoutError("VPAC MSC0 M2M timeout")
+
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+
+        self._cap_mm.seek(0)
+        return self._cap_mm.read(self.out_size)
+
+    def close(self) -> None:
+        if getattr(self, "_streaming", False):
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
+                fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
+            except OSError:
+                pass
+            self._streaming = False
+        for attr in ("_out_mm", "_cap_mm"):
+            mm = getattr(self, attr, None)
+            if mm is not None:
+                mm.close()
+                setattr(self, attr, None)
+        if getattr(self, "fd", -1) >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def compute_flat_field_lsc(
+    raw_bytes: bytes,
+    width: int,
+    height: int,
+    bits: int = 10,
+    black_level: int = 64,
+    gen: int = 1,
+) -> tuple[bytes, dict]:
+    """Compute a 64x64 2D per-channel flat-field LSC table from a uniform Bayer frame.
+
+    Returns (table_bytes[3088], summary_dict).
+    Each Bayer phase c0=(0,0), c1=(0,1), c2=(1,0), c3=(1,1) is calibrated
+    independently in Q8+1 format (gain = 1 + v/256, v in 0..255), removing both
+    radial luminance vignetting and radial/asymmetric color shading.
+    """
+    import numpy as np
+
+    gw = ((width + 63) // 64) + 1
+    gh = ((height + 63) // 64) + 1
+    if gw * gh > VPAC_LSC_MAX_ENTRIES:
+        raise ValueError(f"LSC grid {gw}x{gh} exceeds {VPAC_LSC_MAX_ENTRIES} entries")
+
+    if bits > 8:
+        arr = np.frombuffer(raw_bytes, dtype=np.uint16, count=width * height).reshape((height, width))
+    else:
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8, count=width * height).reshape((height, width))
+
+    planes = [
+        np.maximum(arr[0::2, 0::2].astype(np.float32) - black_level, 1.0),
+        np.maximum(arr[0::2, 1::2].astype(np.float32) - black_level, 1.0),
+        np.maximum(arr[1::2, 0::2].astype(np.float32) - black_level, 1.0),
+        np.maximum(arr[1::2, 1::2].astype(np.float32) - black_level, 1.0),
+    ]
+    ph, pw = planes[0].shape
+
+    grids = np.zeros((4, gh, gw), dtype=np.float32)
+    half_win = 16  # 32x32 half-res pixels = 64x64 full-res pixels around each vertex
+    for gy in range(gh):
+        cy = min(ph - 1, gy * 32)
+        y0, y1 = max(0, cy - half_win), min(ph, cy + half_win + 1)
+        for gx in range(gw):
+            cx = min(pw - 1, gx * 32)
+            x0, x1 = max(0, cx - half_win), min(pw, cx + half_win + 1)
+            for c in range(4):
+                # Use median to reject isolated hot pixels or small specks on the target
+                grids[c, gy, gx] = float(np.median(planes[c][y0:y1, x0:x1]))
+
+    # Gentle 3x3 [1,2,1] separable smoothing on the coarse mesh for buttery gradients
+    for c in range(4):
+        g = grids[c]
+        pad_x = np.pad(g, ((0, 0), (1, 1)), mode="edge")
+        sm = 0.25 * pad_x[:, :-2] + 0.5 * pad_x[:, 1:-1] + 0.25 * pad_x[:, 2:]
+        pad_y = np.pad(sm, ((1, 1), (0, 0)), mode="edge")
+        grids[c] = 0.25 * pad_y[:-2, :] + 0.5 * pad_y[1:-1, :] + 0.25 * pad_y[2:, :]
+
+    # Per-channel inverse gain normalized to each channel's 98th percentile peak
+    # so both luminance falloff and color cast vanish uniformly across the frame.
+    q8 = np.zeros((4, gh, gw), dtype=np.uint8)
+    max_gains = []
+    for c in range(4):
+        peak = float(np.percentile(grids[c], 98))
+        floor_v = max(peak * 0.25, 1.0)
+        gain = peak / np.maximum(grids[c], floor_v)
+        gain = np.clip(gain, 1.0, 1.996)
+        # Shift so minimum gain in the grid is >= 1.0 (avoid wasting headroom)
+        min_g = float(gain.min())
+        if min_g > 1.0:
+            gain = np.clip(gain / min_g, 1.0, 1.996)
+        q8[c] = np.clip(np.round((gain - 1.0) * 256.0), 0, 255).astype(np.uint8)
+        max_gains.append(round(float(gain.max()), 3))
+
+    entries = []
+    for gy in range(gh):
+        for gx in range(gw):
+            w32 = (
+                int(q8[0, gy, gx])
+                | (int(q8[1, gy, gx]) << 8)
+                | (int(q8[2, gy, gx]) << 16)
+                | (int(q8[3, gy, gx]) << 24)
+            )
+            entries.append(w32)
+    while len(entries) < VPAC_LSC_MAX_ENTRIES:
+        entries.append(0)
+
+    hdr = struct.pack("<IHHII", VPAC_LSC_MAGIC, gw, gh, int(gen), 0)
+    body = struct.pack(f"<{VPAC_LSC_MAX_ENTRIES}I", *entries)
+    tbl = hdr + body
+    assert len(tbl) == VPAC_LSC_TABLE_BYTES
+    return tbl, {"gw": gw, "gh": gh, "max_gains": max_gains, "gen": int(gen)}
 
 
 if __name__ == "__main__":

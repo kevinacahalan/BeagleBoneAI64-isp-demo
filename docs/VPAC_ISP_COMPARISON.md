@@ -152,3 +152,26 @@ All 8 VPAC0/VISS0 hardware ISP stages are now live on silicon and exposed as **1
 
 All 8 stages combined execute on VISS0 silicon in **3.24 ms** (`~308 FPS` silicon capacity, **30.0 FPS** end-to-end live MJPEG stream, `frames_err=0`) with differential per-frame caching (`vpac_viss_hw_apply_frame`) so steady-state register writes take ~1 µs and heavy LUT/mesh blocks only reprogram when a slider moves.
 
+---
+
+## 6. Dual-Camera VPAC0 Upgrades (VISS0 Time-Sharing, Flat-Field LSC, H3A, MSC0, Persistence)
+
+All five follow-on VPAC0 hardware ISP upgrades are implemented and verified on live BeagleBone AI-64 silicon across full reboots (`frames_ok > 3200, frames_err = 0, msc_ok > 3200, msc_err = 0`):
+
+1. **Dual-Camera Time-Shared VPAC0/VISS0 (CSI0 IMX219 + CSI1 ST VD66GY):**
+   - CSI1 (`1120×1360` 8-bit `GRBG`) now runs natively through `/dev/video2` alongside CSI0 (`1640×1232` 10-bit `RG10`) with zero-copy `DMABUF` input and independent per-context V4L2 controls & tuning drawers in the web UI.
+   - `RAWFE PWL3 WB1` scales 8-bit inputs by `4.0×` (`0..255 → 0..1020`) prior to OTF DPC, LSC, H3A, and WB2, giving VD66GY full `U13Q9` AWB gain headroom (`4×`) without saturation.
+   - Measured VISS0 silicon time for CSI1 VD66GY: **2.46 ms** (vs `46.8 ms` on A72 SW, boosting live dual-camera CSI1 FPS from `19.6 → 33.9–37.2 FPS` while CSI0 holds `30.9 FPS`).
+2. **One-Click Flat-Field 2D LSC Calibration (`VPAC_CID_LSC_TABLE`, `0x00981905`):**
+   - `POST /api/calibrate_lsc/<cam_id>` captures a live raw Bayer frame, computes a per-phase (`R, Gr, Gb, B`) 64×64 Q8+1 gain mesh (`struct vpac_lsc_table`, 3088 bytes), uploads it via `VIDIOC_S_EXT_CTRLS`, and smoothly blends it by `lsc_strength` (`0–100%`).
+   - Verified on CSI1 uniform ceiling: corner ratio `0.751 → 0.983`, R/G color-shading std `5.25 → 1.61` (`-69%`), B/G std `4.24 → 1.52` (`-64%`).
+3. **Hardware H3A (AE/AWB) 8×6 Statistics Engine (`VPAC_CID_H3A_STATS`, `0x00981906`):**
+   - `VISS_H3A` (`0x20400`, tapping post-LSC output) accumulates 48 paxels (`8×6`, 32×32 subsampling, 288-byte/row 32B-aligned stride) directly into `VPAC0_SL2 + 0x30000` with zero extra UDMA channels.
+   - Matches NumPy ground truth to `>99.3%` on both CSI0 and CSI1, driving 0%-A72-CPU AE/AWB with live **Average** and **Center-Weighted** metering toggles in the UI.
+4. **VPAC0 MSC0 Hardware 5-Tap 32-Phase Polyphase Scaler (`/dev/video3`, `ti-vpac-msc-r5f`):**
+   - Added `V4L2_PIX_FMT_NV16` semi-planar 4:2:2 output to VISS0 (`OUT_CH2=Y8` + `OUT_CH3=UV8`, preserving full 5×5 `FCP_EE` sharpening and full vertical chroma for lossless PNG snapshots) and brought up `VPAC0 MSC0` (`0x0F1C0000`, `HTS PIPE1 / HWA4 / DMA32 / DMA304`, UTC1 ch `3..4`) inside the 16.6 KB bare-metal R5F firmware with 3 auto-selected bandwidth-matched 32-phase 5-tap filter tables (`1×..1.6×`, `1.6×..2.8×`, `2.8×..4×`).
+   - Zero-copy `CSI2RX → VISS0 (NV16) → MSC0 (NV12)` via `DMABUF`: CSI0 `1640×1232 → 820×616` and CSI1 `1120×1360 → 560×680` run in `~4.8–5.5 ms` average HW time (`GREY` 4× downscale `1640×1232 → 410×308` in `3.15 ms` HW), ready for both anti-aliased previews and direct C7x DSP AI preprocessing.
+5. **Persistent Tuning & Calibration Across Reboots:**
+   - All per-camera tuning controls, H3A metering mode, and flat-field LSC binary meshes (`state/settings.json`, `state/lsc_csi0.bin`, `state/lsc_csi1.bin`) are saved atomically and auto-loaded on startup, verified across a full `sudo reboot` with `vpac-viss-r5f.service`, `dual-cam-web.service`, and C7x DSP remoteproc coexistence intact.
+
+

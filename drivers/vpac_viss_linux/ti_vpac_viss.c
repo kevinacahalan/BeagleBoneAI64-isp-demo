@@ -119,6 +119,8 @@ struct vpac_viss_dev {
 	void __iomem *dru1;
 	void __iomem *viss;
 	void __iomem *hts;
+	void __iomem *sl2_h3a_io;
+	u8 h3a_raw_buf[VPAC_H3A_ROWS * 320U];
 	void __iomem *sp_data;
 	void __iomem *sp_rt;
 	void __iomem *tx_ring_rt[NUM_CH];
@@ -134,6 +136,7 @@ struct vpac_viss_dev {
 
 	/* Cached VISS hardware state */
 	struct vpac_viss_hw_cache hw_cache;
+	u32 lsc_gen_seq;
 
 	/* V4L2 M2M */
 	struct v4l2_device v4l2_dev;
@@ -179,6 +182,10 @@ struct vpac_viss_ctx {
 	u8  lsc_strength;
 	u8  glbce_strength;
 	u8  use_ccm;
+	u32 lsc_custom_gen;
+	struct vpac_lsc_table lsc_tbl;
+	struct vpac_h3a_stats h3a_stats;
+	u32 h3a_seq;
 };
 
 static struct vpac_viss_dev *g_viss_dev;
@@ -376,6 +383,7 @@ static int vpac_hw_init(struct vpac_viss_dev *dev)
 		writel(BIT(31), dev->tchan_rt[c] + TCHAN_RT_CTL);
 		dev->ch_en[c] = true;
 	}
+	dev->sl2_h3a_io = ioremap_wc(VPAC0_SL2_PHYS + VPAC_SL2_H3A_OFF, VPAC_SL2_H3A_SIZE);
 
 	return 0;
 }
@@ -404,6 +412,7 @@ static void vpac_hw_cleanup(struct vpac_viss_dev *dev)
 	}
 	if (dev->sp_rt) iounmap(dev->sp_rt);
 	if (dev->sp_data) iounmap(dev->sp_data);
+	if (dev->sl2_h3a_io) iounmap(dev->sl2_h3a_io);
 	if (dev->hts) iounmap(dev->hts);
 	if (dev->viss) iounmap(dev->viss);
 	if (dev->dru1) iounmap(dev->dru1);
@@ -444,7 +453,10 @@ static void vpac_viss_job_work(struct work_struct *work)
 	src_pa = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 0);
 	dst_pa = vb2_dma_contig_plane_dma_addr(&dst_vb->vb2_buf, 0);
 
-	vpac_viss_params_default_imx219(&p, ctx->width, ctx->height);
+	if (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8)
+		vpac_viss_params_default_vd66gy(&p, ctx->width, ctx->height);
+	else
+		vpac_viss_params_default_imx219(&p, ctx->width, ctx->height);
 	p.in_stride = ctx->in_bytesperline;
 	p.out_stride = ctx->out_bytesperline;
 	p.in_bayer = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ?
@@ -467,16 +479,18 @@ static void vpac_viss_job_work(struct work_struct *work)
 	p.lsc_strength = ctx->lsc_strength;
 	p.glbce_strength = ctx->glbce_strength;
 	p.use_ccm = ctx->use_ccm;
+	p.lsc_custom_gen = ctx->lsc_custom_gen;
 
 	mutex_lock(&dev->hw_lock);
 
 	vpac_viss_hw_apply_frame(dev->viss, dev->hts, &dev->hw_cache, &p,
-				 ch_utc[CH_IN], ch_utc[CH_OUT]);
+				 &ctx->lsc_tbl, ch_utc[CH_IN], ch_utc[CH_OUT], 0);
 
 	vpac_viss_hw_build_trpds(&dev->dma_mem->desc[CH_IN],
 				 &dev->dma_mem->desc[CH_OUT],
+				 NULL,
 				 (u64)src_pa, (u64)dst_pa,
-				 ch_cq[CH_IN], ch_cq[CH_OUT], &p);
+				 ch_cq[CH_IN], ch_cq[CH_OUT], 0, &p);
 	wmb();
 
 	for (c = 0; c < NUM_CH; c++) {
@@ -517,6 +531,12 @@ static void vpac_viss_job_work(struct work_struct *work)
 	if (done && resp0 == 0 && resp1 == 0) {
 		u64 us = (u64)ktime_to_us(ktime_sub(t1, t0));
 
+		if (dev->sl2_h3a_io) {
+			memcpy_fromio(dev->h3a_raw_buf, dev->sl2_h3a_io,
+				      sizeof(dev->h3a_raw_buf));
+			vpac_viss_hw_parse_h3a(dev->h3a_raw_buf, &p,
+					       ++ctx->h3a_seq, &ctx->h3a_stats);
+		}
 		dev->last_hw_us = us;
 		dev->total_hw_us += us;
 		dev->frames_ok++;
@@ -573,14 +593,32 @@ static int vpac_viss_s_ctrl(struct v4l2_ctrl *ctrl)
 	case VPAC_CID_LSC_STRENGTH:   ctx->lsc_strength = ctrl->val; break;
 	case VPAC_CID_GLBCE_STRENGTH: ctx->glbce_strength = ctrl->val; break;
 	case VPAC_CID_CCM_ENABLE:     ctx->use_ccm = ctrl->val ? 1 : 0; break;
+	case VPAC_CID_LSC_TABLE:
+		memcpy(&ctx->lsc_tbl, ctrl->p_new.p_u8, sizeof(ctx->lsc_tbl));
+		ctx->lsc_custom_gen = (ctx->lsc_tbl.magic == VPAC_LSC_MAGIC) ?
+				      ++ctx->dev->lsc_gen_seq : 0U;
+		break;
 	default:
 		return -EINVAL;
 	}
 	return 0;
 }
 
+static int vpac_viss_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vpac_viss_ctx *ctx =
+		container_of(ctrl->handler, struct vpac_viss_ctx, ctrl_hdl);
+
+	if (ctrl->id == VPAC_CID_H3A_STATS) {
+		memcpy(ctrl->p_new.p_u8, &ctx->h3a_stats, sizeof(ctx->h3a_stats));
+		return 0;
+	}
+	return -EINVAL;
+}
+
 static const struct v4l2_ctrl_ops vpac_viss_ctrl_ops = {
 	.s_ctrl = vpac_viss_s_ctrl,
+	.g_volatile_ctrl = vpac_viss_g_volatile_ctrl,
 };
 
 static const struct v4l2_ctrl_config vpac_custom_ctrls[] = {
@@ -618,6 +656,23 @@ static const struct v4l2_ctrl_config vpac_custom_ctrls[] = {
 		.name = "Color Matrix (CCM)",
 		.type = V4L2_CTRL_TYPE_BOOLEAN,
 		.min  = 0, .max = 1, .step = 1, .def = 1,
+	},
+	{
+		.ops  = &vpac_viss_ctrl_ops,
+		.id   = VPAC_CID_LSC_TABLE,
+		.name = "Flat-Field LSC Table",
+		.type = V4L2_CTRL_TYPE_U8,
+		.min  = 0, .max = 255, .step = 1, .def = 0,
+		.dims = { sizeof(struct vpac_lsc_table) },
+	},
+	{
+		.ops   = &vpac_viss_ctrl_ops,
+		.id    = VPAC_CID_H3A_STATS,
+		.name  = "H3A AE/AWB Statistics",
+		.type  = V4L2_CTRL_TYPE_U8,
+		.flags = V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_READ_ONLY,
+		.min   = 0, .max = 255, .step = 1, .def = 0,
+		.dims  = { sizeof(struct vpac_h3a_stats) },
 	},
 };
 
@@ -884,7 +939,7 @@ static int vpac_open(struct file *file)
 	ctx->use_ccm = 1;
 
 	v4l2_fh_init(&ctx->fh, &dev->vfd);
-	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 13);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 15);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_viss_ctrl_ops,
 			  V4L2_CID_RED_BALANCE, 100, 4000, 1, 1000);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_viss_ctrl_ops,

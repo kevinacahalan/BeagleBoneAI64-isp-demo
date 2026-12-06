@@ -387,6 +387,69 @@ body {
   cursor: not-allowed;
 }
 
+.preset-btn.active {
+  color: var(--text-primary);
+  border-color: var(--cam-accent);
+  background: rgba(59, 158, 255, 0.16);
+}
+
+.cam-csi1 .drawer-badge {
+  color: var(--accent-csi1);
+  background: rgba(229, 160, 59, 0.12);
+  border-color: rgba(229, 160, 59, 0.3);
+}
+
+.cam-csi1 .preset-btn.active {
+  background: rgba(229, 160, 59, 0.18);
+}
+
+.meter-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.meter-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.lsc-cal-row {
+  padding: 6px 8px;
+  background: rgba(18, 21, 26, 0.55);
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  gap: 8px 10px;
+}
+
+.lsc-status-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-control);
+  border: 1px solid var(--border-hairline);
+  border-radius: 4px;
+  padding: 2px 7px;
+}
+
+.lsc-status-pill.is-cal {
+  color: var(--status-ok);
+  background: rgba(56, 184, 124, 0.12);
+  border-color: rgba(56, 184, 124, 0.35);
+}
+
+.cal-btn {
+  color: var(--text-primary);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.lsc-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-left: auto;
+}
+
 .controls-grid {
   display: flex;
   flex-direction: column;

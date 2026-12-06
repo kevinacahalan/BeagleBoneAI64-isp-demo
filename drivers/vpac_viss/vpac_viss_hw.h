@@ -56,9 +56,15 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define VPAC0_HTS_SIZE       0x00004000U
 #define VPAC0_VISS_PHYS      0x0F080000ULL
 #define VPAC0_VISS_SIZE      0x00060000U
+#define VPAC0_MSC_PHYS       0x0F1C0000ULL
+#define VPAC0_MSC_SIZE       0x00001000U
 #define VPAC0_DRU1_PHYS      0x0F300000ULL
 #define VPAC0_DRU1_SIZE      0x00080000U
 #define VPAC0_SL2_PHYS       0x4F00000000ULL
+
+/* MSC sub-block offsets from VPAC0_MSC_PHYS */
+#define MSC_CORE_OFF         0x0000U
+#define MSC_LSE_OFF          0x0800U
 
 /* VISS sub-block offsets from VPAC0_VISS_PHYS */
 #define VISS_TOP_OFF         0x00000U
@@ -67,12 +73,14 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define VISS_CFA_OFF         0x08000U
 #define VISS_FCC_OFF         0x10000U
 #define VISS_RAWFE_OFF       0x20000U
+#define VISS_H3A_OFF         0x20400U
 #define VISS_RAWFE_LSC_OFF   0x28000U
 #define VISS_NSF4V_OFF       0x40000U
 #define VISS_EE_OFF          0x50000U
 
 /* HTS register offsets from VPAC0_HTS_PHYS */
 #define HTS_PIPE0_CTL        0x0000U
+#define HTS_PIPE1_CTL        0x0004U
 #define HTS_HWA0_SCH         0x0050U
 #define HTS_HWA0_HOP         0x0054U
 #define HTS_HWA0_WD          0x0058U
@@ -84,24 +92,47 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define HTS_HWA0_PROD3       0x00B4U
 #define HTS_HWA0_PROD3B      0x00B8U
 #define HTS_HWA0_PROD3C      0x00BCU
+#define HTS_HWA4_SCH         0x0330U
+#define HTS_HWA4_HOP         0x0334U
+#define HTS_HWA4_WD          0x0338U
+#define HTS_HWA4_BW          0x033CU
+#define HTS_HWA4_CONS0       0x0340U
+#define HTS_HWA4_PROD0       0x0348U
+#define HTS_HWA4_PROD0B      0x034CU
+#define HTS_HWA4_PROD0C      0x0350U
 #define HTS_DMA0_SCH         0x09A8U
 #define HTS_DMA0_HOP         0x09ACU
 #define HTS_DMA0_PROD0       0x09B8U
 #define HTS_DMA0_PROD0B      0x09BCU
 #define HTS_DMA0_PROD0C      0x09C0U
+#define HTS_DMA32_SCH        0x0D40U
+#define HTS_DMA32_HOP        0x0D44U
+#define HTS_DMA32_PROD0      0x0D50U
+#define HTS_DMA32_PROD0B     0x0D54U
+#define HTS_DMA32_PROD0C     0x0D58U
 #define HTS_DMA242_SCH       0x21DCU
 #define HTS_DMA242_C0        0x21ECU
 #define HTS_DMA243_SCH       0x21F0U
 #define HTS_DMA243_C0        0x2200U
+#define HTS_DMA304_SCH       0x2344U
+#define HTS_DMA304_C0        0x2354U
 
-/* SL2 circular line-buffer layout (within 2 MB VPAC0_SL2)
+/* SL2 circular line-buffer layout (within 512 KB VPAC0_SL2)
  * 28 input lines (93 KB @ 1640px) gives >=20-line preload headroom so even the
  * full RAWFE + NSF4V(7L) + GLBCE(1L) + CFA(3L) + EE(2L) pipe never races DMA0.
  */
 #define VPAC_CBUF_IN_LINES   28U
 #define VPAC_CBUF_OUT_LINES  8U
+#define VPAC_CBUF_UV_LINES   8U
 #define VPAC_SL2_IN_OFF      0x00000U
 #define VPAC_SL2_OUT0_OFF    0x20000U
+#define VPAC_SL2_OUT1_OFF    0x28000U /* NV16 UV8 plane circular buffer */
+#define VPAC_SL2_H3A_OFF     0x30000U
+#define VPAC_SL2_H3A_SIZE    0x02000U /* 8 KB linear H3A AE/AWB stats ring in SL2 */
+#define VPAC_MSC_IN_LINES    8U
+#define VPAC_MSC_OUT_LINES   4U
+#define VPAC_SL2_MSC_IN_OFF  0x40000U
+#define VPAC_SL2_MSC_OUT_OFF 0x50000U
 
 /* Supported Bayer patterns */
 #define VPAC_BAYER_RGGB      0U
@@ -112,6 +143,12 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 /* Supported output formats */
 #define VPAC_OUT_FMT_YUYV    0U
 #define VPAC_OUT_FMT_UYVY    1U
+#define VPAC_OUT_FMT_NV16    2U /* Semi-planar 4:2:2 (Y8 + UV8, full H each) */
+
+/* Supported MSC0 modes */
+#define VPAC_MSC_FMT_GREY       0U /* GREY -> GREY */
+#define VPAC_MSC_FMT_NV12       1U /* NV12 -> NV12 */
+#define VPAC_MSC_FMT_NV16_NV12  2U /* NV16 -> NV12 (scales & converts 4:2:2->4:2:0) */
 
 /* Custom V4L2 user control IDs (shared by Option 1, Option 2, and Python client) */
 #define VPAC_CID_BASE            (0x00980900U + 0x1000U)
@@ -119,7 +156,45 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define VPAC_CID_DPC_STRENGTH    (VPAC_CID_BASE + 1U) /* 0..100: Defect Pixel (OTF DPC) */
 #define VPAC_CID_LSC_STRENGTH    (VPAC_CID_BASE + 2U) /* 0..100: Lens Shading (LSC) */
 #define VPAC_CID_GLBCE_STRENGTH  (VPAC_CID_BASE + 3U) /* 0..100: Local WDR Contrast (GLBCE) */
-#define VPAC_CID_CCM_ENABLE      (VPAC_CID_BASE + 4U) /* 0..1:   IMX219 D65 3x3 CCM */
+#define VPAC_CID_CCM_ENABLE      (VPAC_CID_BASE + 4U) /* 0..1:   Color Correction Matrix */
+#define VPAC_CID_LSC_TABLE       (VPAC_CID_BASE + 5U) /* U8[3088]: Custom 2D Flat-Field LSC */
+#define VPAC_CID_H3A_STATS       (VPAC_CID_BASE + 6U) /* U8[400]:  Hardware H3A 8x6 AE/AWB stats */
+
+/* Hardware H3A 8x6 AE/AWB statistics grid (48 paxels, 400 bytes total) */
+#define VPAC_H3A_MAGIC           0x48334131U /* "H3A1" */
+#define VPAC_H3A_COLS            8U
+#define VPAC_H3A_ROWS            6U
+#define VPAC_H3A_PAXELS          (VPAC_H3A_COLS * VPAC_H3A_ROWS)
+
+struct vpac_h3a_paxel {
+	viss_u16 r_avg;    /* 10-bit mean R [0..1023] */
+	viss_u16 g_avg;    /* 10-bit mean G [0..1023] */
+	viss_u16 b_avg;    /* 10-bit mean B [0..1023] */
+	viss_u16 unsat;    /* unsaturated 2x2 block count */
+};
+
+struct vpac_h3a_stats {
+	viss_u32 magic;       /* VPAC_H3A_MAGIC */
+	viss_u16 cols;        /* 8 */
+	viss_u16 rows;        /* 6 */
+	viss_u16 blk_per_win; /* total 2x2 subsampled blocks per paxel */
+	viss_u16 in_bits;     /* 10 or 8 (H3A always outputs 10-bit scale) */
+	viss_u32 frame_seq;   /* monotonic frame counter */
+	struct vpac_h3a_paxel paxels[VPAC_H3A_PAXELS];
+};
+
+/* Custom 2D Flat-Field LSC table (64x64 grid, up to 32x24 = 768 entries) */
+#define VPAC_LSC_MAGIC           0x4C534331U /* "LSC1" */
+#define VPAC_LSC_MAX_ENTRIES     768U
+
+struct vpac_lsc_table {
+	viss_u32 magic;    /* VPAC_LSC_MAGIC when valid; 0 to revert to radial */
+	viss_u16 gw;       /* grid width  = ceil(W/64) + 1 (27 for 1640, 19 for 1120) */
+	viss_u16 gh;       /* grid height = ceil(H/64) + 1 (21 for 1232, 23 for 1360) */
+	viss_u32 gen;      /* monotonic generation counter (0 = inactive) */
+	viss_u32 flags;    /* reserved (0) */
+	viss_u32 entries[VPAC_LSC_MAX_ENTRIES]; /* packed [c3<<24|c2<<16|c1<<8|c0] Q8+1 */
+};
 
 /*
  * CPPI5 Type-9 Transfer Request (64 bytes, 64-byte aligned).
@@ -191,6 +266,7 @@ struct vpac_viss_params {
 	viss_u16 gamma_centi;    /* 100..300 (1.00..3.00, default 220 = 2.20) */
 	viss_u16 contrast_pct;   /* 50..150 (default 100) */
 	viss_u16 saturation_pct; /* 0..200 (default 100) */
+	viss_u32 lsc_custom_gen; /* 0 = parametric radial, >0 = custom flat-field LSC gen */
 };
 
 /* Cached hardware state so per-frame updates only touch changed LUTs/blocks */
@@ -210,28 +286,83 @@ struct vpac_viss_hw_cache {
 	viss_u16 gamma_centi;
 	viss_u16 contrast_pct;
 	viss_u8  glbce_inited;
+	viss_u8  ee_lut_zeroed;
+	viss_u32 lsc_custom_gen;
 };
 
 void vpac_viss_params_default_imx219(struct vpac_viss_params *p,
 				     viss_u16 width, viss_u16 height);
 
+void vpac_viss_params_default_vd66gy(struct vpac_viss_params *p,
+				     viss_u16 width, viss_u16 height);
+
 void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
+			    struct vpac_viss_hw_cache *cache,
 			    const struct vpac_viss_params *p,
-			    viss_u16 utc_in_ch, viss_u16 utc_out_ch);
+			    const struct vpac_lsc_table *lsc_tbl,
+			    viss_u16 utc_in_ch, viss_u16 utc_out0_ch,
+			    viss_u16 utc_out1_ch);
 
 void vpac_viss_hw_apply_frame(viss_iomem_t viss, viss_iomem_t hts,
 			      struct vpac_viss_hw_cache *cache,
 			      const struct vpac_viss_params *p,
-			      viss_u16 utc_in_ch, viss_u16 utc_out_ch);
+			      const struct vpac_lsc_table *lsc_tbl,
+			      viss_u16 utc_in_ch, viss_u16 utc_out0_ch,
+			      viss_u16 utc_out1_ch);
 
 void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 				const struct vpac_viss_params *p);
 
+void vpac_viss_hw_parse_h3a(const void *sl2_h3a_raw,
+			    const struct vpac_viss_params *p,
+			    viss_u32 frame_seq,
+			    struct vpac_h3a_stats *out);
+
 void vpac_viss_hw_build_trpds(struct vpac_trpd *in_desc,
-			      struct vpac_trpd *out_desc,
+			      struct vpac_trpd *out0_desc,
+			      struct vpac_trpd *out1_desc,
 			      viss_u64 src_pa, viss_u64 dst_pa,
-			      viss_u16 cq_in, viss_u16 cq_out,
+			      viss_u16 cq_in, viss_u16 cq_out0,
+			      viss_u16 cq_out1,
 			      const struct vpac_viss_params *p);
+
+/* VPAC0 MSC0 (5-tap 32-phase polyphase hardware multi-scaler) */
+struct vpac_msc_params {
+	viss_u16 in_width;
+	viss_u16 in_height;
+	viss_u16 in_stride;
+	viss_u16 out_width;
+	viss_u16 out_height;
+	viss_u16 out_stride;
+	viss_u8  fmt;      /* VPAC_MSC_FMT_GREY or VPAC_MSC_FMT_NV12 */
+	viss_u8  uv_pass;  /* internal: 0=luma/grey, 1=interleaved UV */
+	viss_u16 rsv;
+};
+
+void vpac_msc_hw_init_coefs(viss_iomem_t msc);
+
+void vpac_msc_hw_configure(viss_iomem_t msc, viss_iomem_t hts,
+			   viss_u16 in_w, viss_u16 in_h,
+			   viss_u16 out_w, viss_u16 out_h,
+			   viss_u8 uv_mode,
+			   viss_u16 utc_in_ch, viss_u16 utc_out_ch);
+
+void vpac_msc_hw_build_trpds(struct vpac_trpd *in_desc,
+			     struct vpac_trpd *out_desc,
+			     viss_u64 src_pa, viss_u64 dst_pa,
+			     viss_u16 in_w, viss_u16 in_h, viss_u16 in_stride,
+			     viss_u16 out_w, viss_u16 out_h, viss_u16 out_stride,
+			     viss_u16 cq_in, viss_u16 cq_out);
+
+static inline void vpac_msc_hw_trigger(viss_iomem_t hts)
+{
+	viss_wr32(hts, HTS_PIPE1_CTL, 1U);
+}
+
+static inline int vpac_msc_hw_is_idle(viss_iomem_t hts)
+{
+	return (viss_rd32(hts, HTS_PIPE1_CTL) == 0U);
+}
 
 static inline viss_u32 vpac_trpd_get_response(const struct vpac_trpd *d)
 {

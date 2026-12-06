@@ -133,11 +133,23 @@
               <input type="checkbox" id="ccm-csi0" checked />
               <span>Color Matrix (D65 CCM)</span>
             </label>
-            <div class="preset-group" role="group" aria-label="VPAC ISP presets">
-              <button type="button" class="preset-btn" data-vpac-preset="balanced">Balanced</button>
-              <button type="button" class="preset-btn" data-vpac-preset="lowlight">Low-Light WDR</button>
-              <button type="button" class="preset-btn" data-vpac-preset="bypass">Filters Off</button>
+            <div class="meter-group" role="group" aria-label="CSI0 H3A metering">
+              <span class="meter-label" id="h3a-label-csi0">H3A Metering</span>
+              <button type="button" class="preset-btn active" data-cam="csi0" data-metering="average">Average</button>
+              <button type="button" class="preset-btn" data-cam="csi0" data-metering="center">Center</button>
             </div>
+            <div class="preset-group" role="group" aria-label="CSI0 VPAC ISP presets">
+              <button type="button" class="preset-btn" data-cam="csi0" data-vpac-preset="balanced">Balanced</button>
+              <button type="button" class="preset-btn" data-cam="csi0" data-vpac-preset="lowlight">Low-Light WDR</button>
+              <button type="button" class="preset-btn" data-cam="csi0" data-vpac-preset="bypass">Filters Off</button>
+            </div>
+          </div>
+
+          <div class="ctrl-row lsc-cal-row">
+            <span class="lsc-status-pill" id="lsc-pill-csi0">Radial LSC</span>
+            <button type="button" class="preset-btn cal-btn" id="cal-lsc-csi0" data-cal-lsc="csi0">Calibrate Flat-Field LSC</button>
+            <button type="button" class="preset-btn" id="clear-lsc-csi0" data-clear-lsc="csi0" disabled>Clear LSC</button>
+            <span class="lsc-hint">Point at uniform white wall/ceiling, then calibrate</span>
           </div>
 
           <div class="sliders-grid">
@@ -226,6 +238,10 @@
         <summary>Exposure, white balance &amp; geometry</summary>
         <div class="controls-grid">
           <div class="ctrl-row">
+            <label class="toggle" id="wrap-hwisp-csi1">
+              <input type="checkbox" id="hwisp-csi1" />
+              <span>Hardware VPAC ISP</span>
+            </label>
             <label class="toggle">
               <input type="checkbox" id="ae-csi1" checked />
               <span>Hardware auto exposure</span>
@@ -274,6 +290,80 @@
             <label class="slider-ctrl" id="wrap-bgain-csi1">
               <span class="slider-head"><span>Blue gain</span><output id="val-bgain-csi1">1.00</output></span>
               <input type="range" id="bgain-csi1" min="0.50" max="3.00" step="0.02" value="1.00" disabled />
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <details class="controls-drawer hw-isp-drawer" id="drawer-vpac-csi1" open>
+        <summary>
+          <span>VPAC0/VISS0 Hardware ISP Tuning</span>
+          <span class="drawer-badge" id="badge-vpac-csi1">Hardware pipeline active</span>
+        </summary>
+        <div class="controls-grid" id="vpac-controls-csi1">
+          <div class="ctrl-row">
+            <label class="toggle" id="wrap-ccm-csi1">
+              <input type="checkbox" id="ccm-csi1" checked />
+              <span>Color Matrix (CCM)</span>
+            </label>
+            <div class="meter-group" role="group" aria-label="CSI1 H3A metering">
+              <span class="meter-label" id="h3a-label-csi1">H3A Metering</span>
+              <button type="button" class="preset-btn active" data-cam="csi1" data-metering="average">Average</button>
+              <button type="button" class="preset-btn" data-cam="csi1" data-metering="center">Center</button>
+            </div>
+            <div class="preset-group" role="group" aria-label="CSI1 VPAC ISP presets">
+              <button type="button" class="preset-btn" data-cam="csi1" data-vpac-preset="balanced">Balanced</button>
+              <button type="button" class="preset-btn" data-cam="csi1" data-vpac-preset="lowlight">Low-Light WDR</button>
+              <button type="button" class="preset-btn" data-cam="csi1" data-vpac-preset="bypass">Filters Off</button>
+            </div>
+          </div>
+
+          <div class="ctrl-row lsc-cal-row">
+            <span class="lsc-status-pill" id="lsc-pill-csi1">Radial LSC</span>
+            <button type="button" class="preset-btn cal-btn" id="cal-lsc-csi1" data-cal-lsc="csi1">Calibrate Flat-Field LSC</button>
+            <button type="button" class="preset-btn" id="clear-lsc-csi1" data-clear-lsc="csi1" disabled>Clear LSC</button>
+            <span class="lsc-hint">Point at uniform white wall/ceiling, then calibrate</span>
+          </div>
+
+          <div class="sliders-grid">
+            <label class="slider-ctrl" id="wrap-nsf4-csi1">
+              <span class="slider-head"><span>Spatial Denoise (NSF4V)</span><output id="val-nsf4-csi1">30</output></span>
+              <input type="range" id="nsf4-csi1" min="0" max="100" step="1" value="30" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-ee-csi1">
+              <span class="slider-head"><span>Edge Sharpness (FCP EE)</span><output id="val-ee-csi1">25</output></span>
+              <input type="range" id="ee-csi1" min="0" max="100" step="1" value="25" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-lsc-csi1">
+              <span class="slider-head"><span>Lens Shading (RAWFE LSC)</span><output id="val-lsc-csi1">45%</output></span>
+              <input type="range" id="lsc-csi1" min="0" max="100" step="1" value="45" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-glbce-csi1">
+              <span class="slider-head"><span>Local WDR Contrast (GLBCE)</span><output id="val-glbce-csi1">0</output></span>
+              <input type="range" id="glbce-csi1" min="0" max="100" step="1" value="0" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-dpc-csi1">
+              <span class="slider-head"><span>Defect Pixel (OTF DPC)</span><output id="val-dpc-csi1">50</output></span>
+              <input type="range" id="dpc-csi1" min="0" max="100" step="1" value="50" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-sat-csi1">
+              <span class="slider-head"><span>Color Saturation (FCC)</span><output id="val-sat-csi1">100%</output></span>
+              <input type="range" id="sat-csi1" min="0" max="200" step="2" value="100" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-contrast-csi1">
+              <span class="slider-head"><span>Contrast (FCC LUT)</span><output id="val-contrast-csi1">100%</output></span>
+              <input type="range" id="contrast-csi1" min="50" max="150" step="2" value="100" />
+            </label>
+
+            <label class="slider-ctrl" id="wrap-blvl-csi1">
+              <span class="slider-head"><span>Black Level (RAWFE)</span><output id="val-blvl-csi1">0</output></span>
+              <input type="range" id="blvl-csi1" min="0" max="128" step="1" value="0" />
             </label>
           </div>
         </div>

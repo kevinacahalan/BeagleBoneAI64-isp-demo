@@ -25,8 +25,15 @@ import numpy as np
 # Avoid competing OpenCV thread pools across two concurrent camera threads on dual-core A72
 cv2.setNumThreads(1)
 
-from isp import BayerIsp, FrameStats, Imx219SoftwareAE, IspSettings
-from vpac_m2m import VpacVissM2M, find_vpac_m2m_device
+from isp import BayerIsp, FrameStats, Imx219SoftwareAE, IspSettings, compute_h3a_stats
+from vpac_m2m import (
+    VPAC_LSC_TABLE_BYTES,
+    VpacMscM2M,
+    VpacVissM2M,
+    compute_flat_field_lsc,
+    find_vpac_m2m_device,
+    find_vpac_msc_device,
+)
 from v4l2_capture import (
     MediaCameraInfo,
     SubdevControls,
@@ -42,6 +49,50 @@ from v4l2_capture import (
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATE_DIR = Path(__file__).resolve().parent / "state"
+SETTINGS_FILE = STATE_DIR / "settings.json"
+_STATE_LOCK = threading.Lock()
+
+
+def _nv16_to_bgr(nv16_mm, w: int, h: int) -> np.ndarray:
+    buf = np.frombuffer(nv16_mm, dtype=np.uint8, count=w * h * 2)
+    y = buf[: w * h].reshape((h, w))
+    uv = buf[w * h : w * h * 2].reshape((h, w // 2, 2))
+    yuyv = np.empty((h, w, 2), dtype=np.uint8)
+    yuyv[:, :, 0] = y
+    yuyv[:, 0::2, 1] = uv[:, :, 0]
+    yuyv[:, 1::2, 1] = uv[:, :, 1]
+    return cv2.cvtColor(yuyv, cv2.COLOR_YUV2BGR_YUYV)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_persisted_settings() -> dict[str, Any]:
+    try:
+        if SETTINGS_FILE.is_file():
+            return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.stderr.write(f"[state] Failed to load {SETTINGS_FILE}: {exc}\n")
+    return {}
+
+
+def save_camera_state(cam_id: str, cam_state: dict[str, Any]) -> None:
+    with _STATE_LOCK:
+        all_state = load_persisted_settings()
+        all_state[cam_id] = cam_state
+        try:
+            payload = json.dumps(all_state, indent=2, sort_keys=True).encode("utf-8")
+            _atomic_write_bytes(SETTINGS_FILE, payload)
+        except Exception as exc:
+            sys.stderr.write(f"[state] Failed to save {SETTINGS_FILE}: {exc}\n")
 
 
 class CameraWorker:
@@ -74,13 +125,15 @@ class CameraWorker:
             self.shutter_type = "Global shutter"
             self.bit_depth = 8
 
-        self.settings = IspSettings()
+        self.default_black_level = 64 if self.is_imx219 else 0
+        self.settings = IspSettings(black_level=self.default_black_level)
         self.ae_enabled: bool = True
         self.ae_target: float = 0.24
         self.ev_bias: int = 8  # VD66GY index 0..16 (8 = 0.0 EV)
         self.exposure: int = 1600 if self.is_imx219 else 1420
         self.analogue_gain: int = 160 if self.is_imx219 else 0
         self.vblank: int = 475 if self.is_imx219 else 804
+        self._desired_hw_isp: bool = True
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -89,11 +142,25 @@ class CameraWorker:
         self._subdev: Optional[SubdevControls] = None
         self._cap: Optional[V4L2MmapCapture] = None
         self._vpac: Optional[VpacVissM2M] = None
+        self._msc: Optional[VpacMscM2M] = None
 
         self.hw_isp_available: bool = False
         self.hw_isp_enabled: bool = False
         self.hw_isp_backend: str = ""
         self.hw_vpac_ms: float = 0.0
+        self.hw_msc_ms: float = 0.0
+        self.msc_active: bool = False
+        self.h3a_active: bool = False
+        self._viss_out_fourcc: str = "YUYV"
+
+        self._lsc_path: Path = STATE_DIR / f"lsc_{self.info.cam_id}.bin"
+        self._pending_lsc_bytes: Optional[bytes] = None
+        self._pending_lsc_clear: bool = False
+        self._want_lsc_cal = threading.Event()
+        self._lsc_cal_done = threading.Event()
+        self._lsc_cal_summary: Optional[dict[str, Any]] = None
+        self._lsc_cal_error: Optional[str] = None
+        self._lsc_gen: int = 1
 
         self.latest_jpeg: Optional[bytes] = None
         self.latest_raw: Optional[bytes] = None
@@ -109,6 +176,58 @@ class CameraWorker:
         self.status: str = "initializing"
         self.error: Optional[str] = None
         self.preview_res: tuple[int, int] = (0, 0)
+
+        self._load_persisted()
+
+    def _export_state_unlocked(self) -> dict[str, Any]:
+        return {
+            "settings": dict(self.settings.__dict__),
+            "ae": self.ae_enabled,
+            "ae_target": self.ae_target,
+            "ev_bias": self.ev_bias,
+            "exposure": self.exposure,
+            "analogue_gain": self.analogue_gain,
+            "vblank": self.vblank,
+            "hw_isp": self._desired_hw_isp,
+        }
+
+    def _persist_unlocked(self) -> None:
+        save_camera_state(self.info.cam_id, self._export_state_unlocked())
+
+    def _load_persisted(self) -> None:
+        all_state = load_persisted_settings()
+        st = all_state.get(self.info.cam_id)
+        if isinstance(st, dict):
+            s = st.get("settings")
+            if isinstance(s, dict):
+                for k, v in s.items():
+                    if hasattr(self.settings, k) and k != "lsc_calibrated":
+                        setattr(self.settings, k, v)
+            if "ae" in st:
+                self.ae_enabled = bool(st["ae"])
+            if "ae_target" in st:
+                self.ae_target = max(0.08, min(0.55, float(st["ae_target"])))
+            if "ev_bias" in st:
+                self.ev_bias = max(0, min(16, int(st["ev_bias"])))
+            if "exposure" in st:
+                self.exposure = int(st["exposure"])
+            if "analogue_gain" in st:
+                self.analogue_gain = int(st["analogue_gain"])
+            if "vblank" in st:
+                self.vblank = int(st["vblank"])
+            if "hw_isp" in st:
+                self._desired_hw_isp = bool(st["hw_isp"])
+            if self.settings.ae_metering not in ("average", "center"):
+                self.settings.ae_metering = "average"
+
+        if self._lsc_path.is_file():
+            try:
+                blob = self._lsc_path.read_bytes()
+                if len(blob) == VPAC_LSC_TABLE_BYTES:
+                    self._pending_lsc_bytes = blob
+                    self.settings.lsc_calibrated = True
+            except Exception as exc:
+                sys.stderr.write(f"[{self.info.cam_id}] Failed to load {self._lsc_path}: {exc}\n")
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name=f"cam-{self.info.cam_id}", daemon=True)
@@ -147,32 +266,71 @@ class CameraWorker:
                 self.height,
                 self.fourcc,
                 num_buffers=4,
-                export_dmabuf=self.is_imx219,
+                export_dmabuf=True,
             )
             self._cap.open_and_start()
             self.width = self._cap.width
             self.height = self._cap.height
 
-            if self.is_imx219:
-                found_vpac = find_vpac_m2m_device()
-                if found_vpac is not None:
-                    try:
-                        self._vpac = VpacVissM2M(
-                            dev_path=found_vpac[0],
-                            width=self.width,
-                            height=self.height,
-                            in_fourcc=self.fourcc,
-                            out_fourcc="YUYV",
-                            dmabuf_in=True,
-                            dmabuf_count=4,
-                        )
-                        with self._lock:
-                            self.hw_isp_available = True
-                            self.hw_isp_enabled = True
-                            self.hw_isp_backend = self._vpac.card
-                    except Exception as exc:
-                        sys.stderr.write(f"[csi0] VPAC M2M init skipped: {exc}\n")
-                        self._vpac = None
+            found_vpac = find_vpac_m2m_device()
+            found_msc = find_vpac_msc_device()
+            if found_vpac is not None:
+                use_nv16_msc = found_msc is not None
+                out_fcc = "NV16" if use_nv16_msc else "YUYV"
+                try:
+                    self._vpac = VpacVissM2M(
+                        dev_path=found_vpac[0],
+                        width=self.width,
+                        height=self.height,
+                        in_fourcc=self.fourcc,
+                        out_fourcc=out_fcc,
+                        dmabuf_in=True,
+                        dmabuf_count=4,
+                        export_cap_dmabuf=use_nv16_msc,
+                    )
+                    self._viss_out_fourcc = out_fcc
+                    if use_nv16_msc and self._vpac.cap_dmabuf_fd >= 0:
+                        try:
+                            self._msc = VpacMscM2M(
+                                dev_path=found_msc[0],
+                                in_width=self.width,
+                                in_height=self.height,
+                                out_width=(self.width // 2) & ~1,
+                                out_height=(self.height // 2) & ~1,
+                                in_fourcc="NV16",
+                                out_fourcc="NV12",
+                                dmabuf_in=True,
+                            )
+                        except Exception as msc_exc:
+                            sys.stderr.write(f"[{self.info.cam_id}] VPAC MSC0 init skipped: {msc_exc}\n")
+                            self._msc = None
+                            # Fall back to YUYV if MSC failed to open
+                            self._vpac.close()
+                            self._vpac = VpacVissM2M(
+                                dev_path=found_vpac[0],
+                                width=self.width,
+                                height=self.height,
+                                in_fourcc=self.fourcc,
+                                out_fourcc="YUYV",
+                                dmabuf_in=True,
+                                dmabuf_count=4,
+                            )
+                            self._viss_out_fourcc = "YUYV"
+                    if self._pending_lsc_bytes is not None:
+                        try:
+                            self._vpac.set_lsc_table(self._pending_lsc_bytes)
+                            self._pending_lsc_bytes = None
+                        except Exception as lsc_exc:
+                            sys.stderr.write(f"[{self.info.cam_id}] Saved LSC upload failed: {lsc_exc}\n")
+                    with self._lock:
+                        self.hw_isp_available = True
+                        self.hw_isp_enabled = self._desired_hw_isp
+                        self.msc_active = self._msc is not None
+                        self.hw_isp_backend = self._vpac.card
+                except Exception as exc:
+                    sys.stderr.write(f"[{self.info.cam_id}] VPAC M2M init skipped: {exc}\n")
+                    self._vpac = None
+                    self._msc = None
 
             with self._lock:
                 self.status = "streaming"
@@ -191,6 +349,7 @@ class CameraWorker:
                 raw: Optional[bytes] = None
                 hw_bgr_full: Optional[np.ndarray] = None
                 vpac_ms = 0.0
+                msc_ms = 0.0
                 try:
                     now = time.monotonic()
                     dt = now - last_t
@@ -202,35 +361,48 @@ class CameraWorker:
                         ae_on = self.ae_enabled
                         ae_target = self.ae_target
                         use_hw = self.hw_isp_enabled and (self._vpac is not None) and (dmabuf_fd >= 0)
+                        lsc_clear_req = self._pending_lsc_clear
+                        self._pending_lsc_clear = False
+
+                    # Handle one-click Flat-Field 2D LSC calibration directly on the live Bayer frame
+                    if self._want_lsc_cal.is_set() and self._vpac is not None:
+                        try:
+                            cal_raw = bytes(memoryview(mm)[:nbytes])
+                            self._lsc_gen += 1
+                            tbl, summary = compute_flat_field_lsc(
+                                cal_raw,
+                                self.width,
+                                self.height,
+                                bits=self.bit_depth,
+                                black_level=settings_copy.black_level,
+                                gen=self._lsc_gen,
+                            )
+                            self._vpac.set_lsc_table(tbl)
+                            _atomic_write_bytes(self._lsc_path, tbl)
+                            with self._lock:
+                                self.settings.lsc_calibrated = True
+                                self.settings.lsc_strength = 100
+                                settings_copy.lsc_calibrated = True
+                                settings_copy.lsc_strength = 100
+                                self._lsc_cal_summary = summary
+                                self._lsc_cal_error = None
+                                self._persist_unlocked()
+                        except Exception as cal_exc:
+                            with self._lock:
+                                self._lsc_cal_summary = None
+                                self._lsc_cal_error = str(cal_exc)
+                        finally:
+                            self._want_lsc_cal.clear()
+                            self._lsc_cal_done.set()
+
+                    if lsc_clear_req and self._vpac is not None:
+                        try:
+                            self._vpac.set_lsc_table(None)
+                        except Exception:
+                            pass
 
                     t_proc0 = time.perf_counter()
                     if use_hw and self._vpac is not None:
-                        # Lightweight 1/256th RAW10 subsample every 3rd frame for AE + AWB (<0.4 ms)
-                        if (self.frame_count % 3 == 0) or (self.frame_count < 4):
-                            raw_view = np.frombuffer(mm, dtype=np.uint16, count=self.width * self.height).reshape(
-                                (self.height, self.width)
-                            )
-                            denom = 1023.0 - 64.0
-                            rs = raw_view[0::16, 0::16]
-                            gs = (raw_view[0::16, 1::16].astype(np.uint32) + raw_view[1::16, 0::16].astype(np.uint32)) >> 1
-                            bs = raw_view[1::16, 1::16]
-                            r_mean = max(float(rs.mean()) - 64.0, 0.5) / denom
-                            g_mean = max(float(gs.mean()) - 64.0, 0.5) / denom
-                            b_mean = max(float(bs.mean()) - 64.0, 0.5) / denom
-                            p99 = max(float(np.percentile(gs, 99)) - 64.0, 0.0) / denom
-                            clip_pct = float((gs >= 1019).mean() * 100.0)
-                            del raw_view
-
-                            r_gain, b_gain = self.isp._update_awb(r_mean, g_mean, b_mean, settings_copy)
-                            cached_stats = FrameStats(
-                                mean_luma=round(g_mean, 4),
-                                p99_luma=round(p99, 4),
-                                clip_pct=round(clip_pct, 2),
-                                r_gain=round(r_gain, 3),
-                                g_gain=1.0,
-                                b_gain=round(b_gain, 3),
-                            )
-                        stats = cached_stats
                         cur_rg = self.isp.awb_r if settings_copy.awb else settings_copy.r_gain
                         cur_bg = self.isp.awb_b if settings_copy.awb else settings_copy.b_gain
                         self._vpac.set_isp_params(
@@ -252,28 +424,68 @@ class CameraWorker:
                         cap_mm = self._vpac.process_dmabuf(dmabuf_fd, buf_index=buf_idx)
                         vpac_ms = (time.perf_counter() - t_hw0) * 1000.0
 
-                        # Fast 2x preview from cacheable YUYV buffer (reads 1/4 pixels in cached L2!)
-                        yuyv_u32 = np.frombuffer(
-                            cap_mm, dtype=np.uint32, count=(self.width * self.height) // 2
-                        ).reshape((self.height, self.width // 2))
-                        sub_yuyv = np.ascontiguousarray(yuyv_u32[::2, ::2]).view(np.uint8).reshape(
-                            (self.height // 2, self.width // 2, 2)
-                        )
-                        del yuyv_u32
-                        bgr = cv2.cvtColor(sub_yuyv, cv2.COLOR_YUV2BGR_YUYV)
-                        bgr = self.isp._apply_flips(bgr, settings_copy)
+                        # Read Hardware VISS0 H3A 8x6 AE/AWB stats (0% A72 pixel touch!)
+                        if (self.frame_count % 2 == 0) or (self.frame_count < 4):
+                            h3a = self._vpac.get_h3a_stats()
+                            if h3a is not None:
+                                r_mean, g_mean, b_mean, p99, clip_pct = compute_h3a_stats(
+                                    h3a,
+                                    settings_copy.black_level,
+                                    self.bit_depth,
+                                    settings_copy.ae_metering,
+                                )
+                                r_gain, b_gain = self.isp._update_awb(r_mean, g_mean, b_mean, settings_copy)
+                                cached_stats = FrameStats(
+                                    mean_luma=round(g_mean, 4),
+                                    p99_luma=round(p99, 4),
+                                    clip_pct=round(clip_pct, 2),
+                                    r_gain=round(r_gain, 3),
+                                    g_gain=1.0,
+                                    b_gain=round(b_gain, 3),
+                                )
+                                self.h3a_active = True
+                        stats = cached_stats
 
-                        # Only copy full-res YUYV when a PNG snapshot is requested
-                        if self._want_snapshot.is_set():
-                            yuyv_full = np.frombuffer(
-                                cap_mm, dtype=np.uint8, count=self.width * self.height * 2
-                            ).reshape((self.height, self.width, 2))
-                            hw_bgr_full = self.isp._apply_flips(
-                                cv2.cvtColor(yuyv_full, cv2.COLOR_YUV2BGR_YUYV), settings_copy
+                        if self._msc is not None and self._viss_out_fourcc == "NV16":
+                            t_m0 = time.perf_counter()
+                            sc_mm = self._msc.scale_dmabuf(self._vpac.cap_dmabuf_fd)
+                            msc_ms = (time.perf_counter() - t_m0) * 1000.0
+                            ow, oh = self._msc.out_width, self._msc.out_height
+                            nv12_view = np.frombuffer(sc_mm, dtype=np.uint8, count=(ow * oh * 3) // 2).reshape(
+                                ((oh * 3) // 2, ow)
                             )
-                            del yuyv_full
-                            self._want_snapshot.clear()
+                            bgr = cv2.cvtColor(nv12_view, cv2.COLOR_YUV2BGR_NV12)
+                            del nv12_view
+                            bgr = self.isp._apply_flips(bgr, settings_copy)
+
+                            if self._want_snapshot.is_set():
+                                hw_bgr_full = self.isp._apply_flips(
+                                    _nv16_to_bgr(cap_mm, self.width, self.height), settings_copy
+                                )
+                                self._want_snapshot.clear()
+                        else:
+                            # Fallback YUYV preview path if MSC0 is unavailable
+                            yuyv_u32 = np.frombuffer(
+                                cap_mm, dtype=np.uint32, count=(self.width * self.height) // 2
+                            ).reshape((self.height, self.width // 2))
+                            sub_yuyv = np.ascontiguousarray(yuyv_u32[::2, ::2]).view(np.uint8).reshape(
+                                (self.height // 2, self.width // 2, 2)
+                            )
+                            del yuyv_u32
+                            bgr = cv2.cvtColor(sub_yuyv, cv2.COLOR_YUV2BGR_YUYV)
+                            bgr = self.isp._apply_flips(bgr, settings_copy)
+
+                            if self._want_snapshot.is_set():
+                                yuyv_full = np.frombuffer(
+                                    cap_mm, dtype=np.uint8, count=self.width * self.height * 2
+                                ).reshape((self.height, self.width, 2))
+                                hw_bgr_full = self.isp._apply_flips(
+                                    cv2.cvtColor(yuyv_full, cv2.COLOR_YUV2BGR_YUYV), settings_copy
+                                )
+                                del yuyv_full
+                                self._want_snapshot.clear()
                     else:
+                        self.h3a_active = False
                         raw = bytes(memoryview(mm)[:nbytes])
                         bgr, stats = self.isp.process_preview(raw, self.width, self.height, settings_copy)
 
@@ -327,6 +539,8 @@ class CameraWorker:
                     self.proc_ms = proc_ms if self.proc_ms == 0.0 else (0.85 * self.proc_ms + 0.15 * proc_ms)
                     if vpac_ms > 0.0:
                         self.hw_vpac_ms = vpac_ms if self.hw_vpac_ms == 0.0 else (0.85 * self.hw_vpac_ms + 0.15 * vpac_ms)
+                    if msc_ms > 0.0:
+                        self.hw_msc_ms = msc_ms if self.hw_msc_ms == 0.0 else (0.85 * self.hw_msc_ms + 0.15 * msc_ms)
                     self._cond.notify_all()
         except Exception as exc:
             with self._cond:
@@ -334,6 +548,9 @@ class CameraWorker:
                 self.error = str(exc)
                 self._cond.notify_all()
         finally:
+            if self._msc is not None:
+                self._msc.close()
+                self._msc = None
             if self._vpac is not None:
                 self._vpac.close()
                 self._vpac = None
@@ -372,10 +589,44 @@ class CameraWorker:
         ok, png_buf = cv2.imencode(".png", bgr_full, [int(cv2.IMWRITE_PNG_COMPRESSION), 3])
         return png_buf.tobytes() if ok else None
 
+    def calibrate_lsc(self, timeout_s: float = 2.5) -> dict[str, Any]:
+        with self._lock:
+            if not self.hw_isp_available:
+                return {"ok": False, "error": "VPAC hardware ISP not available"}
+        self._lsc_cal_done.clear()
+        self._want_lsc_cal.set()
+        if not self._lsc_cal_done.wait(timeout=timeout_s):
+            self._want_lsc_cal.clear()
+            return {"ok": False, "error": "Timed out waiting for live frame"}
+        with self._lock:
+            if self._lsc_cal_error:
+                return {"ok": False, "error": self._lsc_cal_error}
+            return {
+                "ok": True,
+                "calibration": self._lsc_cal_summary,
+                "camera": self.get_status_unlocked(),
+            }
+
+    def clear_lsc(self) -> dict[str, Any]:
+        with self._lock:
+            self.settings.lsc_calibrated = False
+            self._pending_lsc_clear = True
+            try:
+                if self._lsc_path.exists():
+                    self._lsc_path.unlink()
+            except OSError:
+                pass
+            self._persist_unlocked()
+            return {"ok": True, "camera": self.get_status_unlocked()}
+
     def update_controls(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if payload.get("reset"):
-                self.settings = IspSettings()
+                keep_cal = self.settings.lsc_calibrated
+                self.settings = IspSettings(
+                    black_level=self.default_black_level,
+                    lsc_calibrated=keep_cal,
+                )
                 self.isp._awb_initialized = False
                 self.ae_enabled = True
                 self.ae_target = 0.24
@@ -389,6 +640,7 @@ class CameraWorker:
                         self.sw_ae.sync_from_manual(self.exposure, self.vblank, self.analogue_gain)
                 if self._subdev is not None:
                     self._init_sensor_controls()
+                self._persist_unlocked()
                 return self.get_status_unlocked()
 
             if "awb" in payload:
@@ -409,27 +661,34 @@ class CameraWorker:
             if "jpeg_quality" in payload:
                 self.settings.jpeg_quality = max(40, min(95, int(payload["jpeg_quality"])))
 
+            # VPAC0/VISS0 Hardware ISP controls (shared by both CSI0 and CSI1)
+            if "hw_isp" in payload and self.hw_isp_available:
+                self.hw_isp_enabled = bool(payload["hw_isp"])
+                self._desired_hw_isp = self.hw_isp_enabled
+            if "nsf4_strength" in payload:
+                self.settings.nsf4_strength = max(0, min(100, int(payload["nsf4_strength"])))
+            if "ee_strength" in payload:
+                self.settings.ee_strength = max(0, min(100, int(payload["ee_strength"])))
+            if "lsc_strength" in payload:
+                self.settings.lsc_strength = max(0, min(100, int(payload["lsc_strength"])))
+            if "dpc_strength" in payload:
+                self.settings.dpc_strength = max(0, min(100, int(payload["dpc_strength"])))
+            if "glbce_strength" in payload:
+                self.settings.glbce_strength = max(0, min(100, int(payload["glbce_strength"])))
+            if "saturation" in payload:
+                self.settings.saturation = max(0, min(200, int(payload["saturation"])))
+            if "contrast" in payload:
+                self.settings.contrast = max(50, min(150, int(payload["contrast"])))
+            if "black_level" in payload:
+                self.settings.black_level = max(0, min(128, int(payload["black_level"])))
+            if "ccm_enable" in payload:
+                self.settings.ccm_enable = bool(payload["ccm_enable"])
+            if "ae_metering" in payload:
+                m = str(payload["ae_metering"]).lower()
+                if m in ("average", "center"):
+                    self.settings.ae_metering = m
+
             if self.is_imx219:
-                if "hw_isp" in payload and self.hw_isp_available:
-                    self.hw_isp_enabled = bool(payload["hw_isp"])
-                if "nsf4_strength" in payload:
-                    self.settings.nsf4_strength = max(0, min(100, int(payload["nsf4_strength"])))
-                if "ee_strength" in payload:
-                    self.settings.ee_strength = max(0, min(100, int(payload["ee_strength"])))
-                if "lsc_strength" in payload:
-                    self.settings.lsc_strength = max(0, min(100, int(payload["lsc_strength"])))
-                if "dpc_strength" in payload:
-                    self.settings.dpc_strength = max(0, min(100, int(payload["dpc_strength"])))
-                if "glbce_strength" in payload:
-                    self.settings.glbce_strength = max(0, min(100, int(payload["glbce_strength"])))
-                if "saturation" in payload:
-                    self.settings.saturation = max(0, min(200, int(payload["saturation"])))
-                if "contrast" in payload:
-                    self.settings.contrast = max(50, min(150, int(payload["contrast"])))
-                if "black_level" in payload:
-                    self.settings.black_level = max(0, min(128, int(payload["black_level"])))
-                if "ccm_enable" in payload:
-                    self.settings.ccm_enable = bool(payload["ccm_enable"])
                 if "ae" in payload:
                     self.ae_enabled = bool(payload["ae"])
                     if self.ae_enabled and self.sw_ae:
@@ -475,6 +734,7 @@ class CameraWorker:
                         if self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, ag):
                             self.analogue_gain = ag
 
+            self._persist_unlocked()
             return self.get_status_unlocked()
 
     def get_status_unlocked(self) -> dict[str, Any]:
@@ -498,7 +758,14 @@ class CameraWorker:
             "fps": round(self.fps, 1),
             "proc_ms": round(self.proc_ms, 1),
             "hw_vpac_ms": round(self.hw_vpac_ms, 2) if (self.hw_isp_enabled and self.hw_isp_available) else None,
-            "isp_mode": "VPAC0/VISS0" if (self.hw_isp_enabled and self.hw_isp_available) else "A72 SW",
+            "hw_msc_ms": round(self.hw_msc_ms, 2) if (self.hw_isp_enabled and self.hw_isp_available and self.msc_active) else None,
+            "msc_active": self.hw_isp_enabled and self.hw_isp_available and self.msc_active,
+            "h3a_active": self.hw_isp_enabled and self.hw_isp_available and self.h3a_active,
+            "isp_mode": (
+                "VPAC0 VISS+MSC"
+                if (self.hw_isp_enabled and self.hw_isp_available and self.msc_active)
+                else ("VPAC0/VISS0" if (self.hw_isp_enabled and self.hw_isp_available) else "A72 SW")
+            ),
             "hw_isp_available": self.hw_isp_available,
             "hw_isp_backend": self.hw_isp_backend,
             "frame_count": self.frame_count,
@@ -539,6 +806,8 @@ class CameraWorker:
                 "contrast": self.settings.contrast,
                 "black_level": self.settings.black_level,
                 "ccm_enable": self.settings.ccm_enable,
+                "ae_metering": self.settings.ae_metering,
+                "lsc_calibrated": self.settings.lsc_calibrated,
             },
         }
 
@@ -701,6 +970,26 @@ class DualCamHandler(BaseHTTPRequestHandler):
                 return
             updated = worker.update_controls(payload)
             self._send_json(updated)
+            return
+
+        if path.startswith("/api/calibrate_lsc/"):
+            cam_id = path.split("/", 3)[3]
+            worker = server.workers.get(cam_id)
+            if worker is None:
+                self._send_json({"error": f"Unknown camera {cam_id}"}, HTTPStatus.NOT_FOUND)
+                return
+            res = worker.calibrate_lsc()
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path.startswith("/api/clear_lsc/"):
+            cam_id = path.split("/", 3)[3]
+            worker = server.workers.get(cam_id)
+            if worker is None:
+                self._send_json({"error": f"Unknown camera {cam_id}"}, HTTPStatus.NOT_FOUND)
+                return
+            res = worker.clear_lsc()
+            self._send_json(res)
             return
 
         self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)

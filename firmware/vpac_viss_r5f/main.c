@@ -113,9 +113,12 @@ static void delay_us(uint32_t us)
 #define PSILCFG_REG_RT_ENABLE           0x0408U
 
 #define RING_ELEMS                      16U
-#define CH_IN                           0U
-#define CH_OUT                          1U
-#define NUM_CH                          2U
+#define CH_VISS_IN                      0U
+#define CH_VISS_OUT0                    1U
+#define CH_VISS_OUT1                    2U
+#define CH_MSC_IN                       3U
+#define CH_MSC_OUT                      4U
+#define NUM_CH                          5U
 
 /* Uncached DMA structures in 0xA2001000 */
 struct ring_buf {
@@ -389,6 +392,73 @@ static void utc_teardown_ch(uint16_t echan, uint16_t utc_ch, uint16_t psil_thrd)
 	tisci_psil_write(psil_thrd, PSILCFG_REG_ENABLE, 0U);
 }
 
+static int run_msc_pass(struct r5f_dma_mem *dma,
+			const uint16_t ch_echan[NUM_CH],
+			const uint16_t ch_utc[NUM_CH],
+			const uint16_t ch_cq[NUM_CH],
+			uint32_t tx_widx[NUM_CH],
+			uint64_t src_pa, uint64_t dst_pa,
+			uint16_t in_w, uint16_t in_h, uint16_t in_stride,
+			uint16_t out_w, uint16_t out_h, uint16_t out_stride,
+			uint8_t uv_mode,
+			uint32_t *out_hw_us, uint32_t *out_r0, uint32_t *out_r1)
+{
+	uint32_t cyc0, cyc1, i, done = 0U;
+	uint32_t r0, r1;
+	uint32_t chs[2] = { CH_MSC_IN, CH_MSC_OUT };
+	uint32_t k;
+
+	vpac_msc_hw_configure((viss_iomem_t)VPAC0_MSC_PHYS,
+			      (viss_iomem_t)VPAC0_HTS_PHYS,
+			      in_w, in_h, out_w, out_h, uv_mode,
+			      ch_utc[CH_MSC_IN], ch_utc[CH_MSC_OUT]);
+
+	vpac_msc_hw_build_trpds(&dma->desc[CH_MSC_IN], &dma->desc[CH_MSC_OUT],
+				src_pa, dst_pa,
+				in_w, in_h, in_stride,
+				out_w, out_h, out_stride,
+				ch_cq[CH_MSC_IN], ch_cq[CH_MSC_OUT]);
+	dsb();
+
+	for (k = 0U; k < 2U; k++) {
+		uint32_t c = chs[k];
+		dma->tx_ring[c].entries[tx_widx[c]] =
+			(uint64_t)(uintptr_t)&dma->desc[c];
+		tx_widx[c] = (tx_widx[c] + 1U) % RING_ELEMS;
+		dsb();
+		wr32(RING_RT(ch_echan[c]) + RING_RT_DB, 1U);
+	}
+
+	cyc0 = rd_cycles();
+	vpac_msc_hw_trigger((viss_iomem_t)VPAC0_HTS_PHYS);
+
+	for (i = 0U; i < 100000U; i++) {
+		uint32_t occ0 = rd32(RING_RT(ch_cq[CH_MSC_IN])  + RING_RT_OCC) & 0x1fffffU;
+		uint32_t occ1 = rd32(RING_RT(ch_cq[CH_MSC_OUT]) + RING_RT_OCC) & 0x1fffffU;
+		if (occ0 && occ1 && vpac_msc_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS)) {
+			done = 1U;
+			break;
+		}
+		delay_us(1U);
+	}
+	cyc1 = rd_cycles();
+	dmb();
+
+	for (k = 0U; k < 2U; k++) {
+		uint32_t c = chs[k];
+		uint32_t occ = rd32(RING_RT(ch_cq[c]) + RING_RT_OCC) & 0x1fffffU;
+		if (occ)
+			wr32(RING_RT(ch_cq[c]) + RING_RT_DB, (uint32_t)(-(int32_t)occ));
+	}
+
+	r0 = vpac_trpd_get_response(&dma->desc[CH_MSC_IN]);
+	r1 = vpac_trpd_get_response(&dma->desc[CH_MSC_OUT]);
+	*out_hw_us = (uint32_t)(cyc1 - cyc0) / 1000U;
+	*out_r0 = r0;
+	*out_r1 = r1;
+	return (done && r0 == 0U && r1 == 0U) ? 0 : (done ? 2 : 1);
+}
+
 int main(void)
 {
 	volatile struct vpac_r5f_shm *shm =
@@ -396,11 +466,11 @@ int main(void)
 	struct r5f_dma_mem *dma =
 		(struct r5f_dma_mem *)(uintptr_t)(VPAC_R5F_SHM_PHYS + VPAC_R5F_DMA_OFF);
 	uint16_t gp_start = 0, gp_num = 0;
-	uint16_t ch_echan[NUM_CH] = { 204U, 205U };
-	uint16_t ch_utc[NUM_CH]   = {   0U,   1U };
-	uint16_t ch_psil[NUM_CH]  = { 0x4840U, 0x4841U };
+	uint16_t ch_echan[NUM_CH] = { 204U, 205U, 206U, 207U, 208U };
+	uint16_t ch_utc[NUM_CH]   = {   0U,   1U,   2U,   3U,   4U };
+	uint16_t ch_psil[NUM_CH]  = { 0x4840U, 0x4841U, 0x4842U, 0x4843U, 0x4844U };
 	uint16_t ch_cq[NUM_CH];
-	uint32_t tx_widx[NUM_CH]  = { 0U, 0U };
+	uint32_t tx_widx[NUM_CH]  = { 0U, 0U, 0U, 0U, 0U };
 	struct vpac_viss_hw_cache hw_cache;
 	uint32_t c;
 	int ret;
@@ -419,18 +489,21 @@ int main(void)
 	ret = tisci_set_device(VPAC0_DEV_ID, 2U); /* STATE_ON */
 	if (ret) { shm->init_err = ret; shm->state = VPAC_R5F_STATE_ERROR; return ret; }
 
+	/* Load VPAC0 MSC0 32-phase 5-tap polyphase filter coefficients once */
+	vpac_msc_hw_init_coefs((viss_iomem_t)VPAC0_MSC_PHYS);
+
 	/* Step 2: Query MAIN_0_R5_0's assigned GP rings (subtype 0x01) for CQ */
 	shm->init_step = 2U;
 	ret = tisci_get_range(RINGACC_ID, 0x01U, &gp_start, &gp_num);
-	if (ret || gp_num < 2U) {
+	if (ret || gp_num < NUM_CH) {
 		shm->init_err = ret ? ret : -20;
 		shm->state = VPAC_R5F_STATE_ERROR;
 		return -1;
 	}
-	ch_cq[CH_IN]  = gp_start;
-	ch_cq[CH_OUT] = (uint16_t)(gp_start + 1U);
+	for (c = 0U; c < NUM_CH; c++)
+		ch_cq[c] = (uint16_t)(gp_start + c);
 
-	/* Step 3: Configure DRU1 + Rings + UDMAP TX ECHAN 204..205 + PSI-L */
+	/* Step 3: Configure DRU1 + Rings + UDMAP TX ECHAN 204..208 + PSI-L */
 	shm->init_step = 3U;
 	wr64(DRU1_QUEUE_CFG(0U), (4ULL << 16));
 
@@ -466,13 +539,15 @@ int main(void)
 		wr32(TCHAN_RT(ch_echan[c]) + TCHAN_RT_CTL, (1U << 31));
 	}
 
-	shm->utc_in_ch   = ch_utc[CH_IN];
-	shm->utc_out_ch  = ch_utc[CH_OUT];
-	shm->cq_in_ring  = ch_cq[CH_IN];
-	shm->cq_out_ring = ch_cq[CH_OUT];
-	shm->init_step   = 99U;
+	shm->utc_in_ch      = ch_utc[CH_VISS_IN];
+	shm->utc_out_ch     = ch_utc[CH_VISS_OUT0];
+	shm->cq_in_ring     = ch_cq[CH_VISS_IN];
+	shm->cq_out_ring    = ch_cq[CH_VISS_OUT0];
+	shm->utc_msc_in_ch  = ch_utc[CH_MSC_IN];
+	shm->utc_msc_out_ch = ch_utc[CH_MSC_OUT];
+	shm->init_step      = 99U;
 	dmb();
-	shm->state       = VPAC_R5F_STATE_READY;
+	shm->state          = VPAC_R5F_STATE_READY;
 	dsb();
 
 	/* Main low-latency command loop */
@@ -485,7 +560,8 @@ int main(void)
 		if (shm->cmd == VPAC_R5F_CMD_SHUTDOWN) {
 			for (c = 0U; c < NUM_CH; c++)
 				utc_teardown_ch(ch_echan[c], ch_utc[c], ch_psil[c]);
-			if (vpac_viss_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS))
+			if (vpac_viss_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS) &&
+			    vpac_msc_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS))
 				tisci_set_device(VPAC0_DEV_ID, 0U); /* AUTO_OFF */
 			shm->status = 0U;
 			shm->state  = VPAC_R5F_STATE_STOPPED;
@@ -500,21 +576,29 @@ int main(void)
 			uint64_t src_pa = shm->src_pa;
 			uint64_t dst_pa = shm->dst_pa;
 			uint32_t cyc0, cyc1, i, done = 0U;
-			uint32_t r0, r1;
+			uint32_t is_nv12, n_viss_ch;
+			uint32_t r0, r1, r2 = 0U;
 
 			memcpy(&p, (const void *)&shm->params, sizeof(p));
+			is_nv12 = (p.out_fmt == VPAC_OUT_FMT_NV16) ? 1U : 0U;
+			n_viss_ch = is_nv12 ? 3U : 2U;
 
 			vpac_viss_hw_apply_frame((viss_iomem_t)VPAC0_VISS_PHYS,
 						 (viss_iomem_t)VPAC0_HTS_PHYS,
 						 &hw_cache, &p,
-						 ch_utc[CH_IN], ch_utc[CH_OUT]);
+						 (const struct vpac_lsc_table *)(VPAC_R5F_SHM_PHYS + VPAC_R5F_LSC_OFF),
+						 ch_utc[CH_VISS_IN], ch_utc[CH_VISS_OUT0],
+						 ch_utc[CH_VISS_OUT1]);
 
-			vpac_viss_hw_build_trpds(&dma->desc[CH_IN], &dma->desc[CH_OUT],
+			vpac_viss_hw_build_trpds(&dma->desc[CH_VISS_IN],
+						 &dma->desc[CH_VISS_OUT0],
+						 is_nv12 ? &dma->desc[CH_VISS_OUT1] : NULL,
 						 src_pa, dst_pa,
-						 ch_cq[CH_IN], ch_cq[CH_OUT], &p);
+						 ch_cq[CH_VISS_IN], ch_cq[CH_VISS_OUT0],
+						 ch_cq[CH_VISS_OUT1], &p);
 			dsb();
 
-			for (c = 0U; c < NUM_CH; c++) {
+			for (c = 0U; c < n_viss_ch; c++) {
 				dma->tx_ring[c].entries[tx_widx[c]] =
 					(uint64_t)(uintptr_t)&dma->desc[c];
 				tx_widx[c] = (tx_widx[c] + 1U) % RING_ELEMS;
@@ -525,10 +609,13 @@ int main(void)
 			cyc0 = rd_cycles();
 			vpac_viss_hw_trigger((viss_iomem_t)VPAC0_HTS_PHYS);
 
+			uint32_t occ0_f = 0U, occ1_f = 0U, occ2_f = 0U;
 			for (i = 0U; i < 100000U; i++) {
-				uint32_t occ0 = rd32(RING_RT(ch_cq[CH_IN])  + RING_RT_OCC) & 0x1fffffU;
-				uint32_t occ1 = rd32(RING_RT(ch_cq[CH_OUT]) + RING_RT_OCC) & 0x1fffffU;
-				if (occ0 && occ1 && vpac_viss_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS)) {
+				occ0_f = rd32(RING_RT(ch_cq[CH_VISS_IN])   + RING_RT_OCC) & 0x1fffffU;
+				occ1_f = rd32(RING_RT(ch_cq[CH_VISS_OUT0]) + RING_RT_OCC) & 0x1fffffU;
+				occ2_f = is_nv12 ?
+					 (rd32(RING_RT(ch_cq[CH_VISS_OUT1]) + RING_RT_OCC) & 0x1fffffU) : 1U;
+				if (occ0_f && occ1_f && occ2_f && vpac_viss_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS)) {
 					done = 1U;
 					break;
 				}
@@ -537,26 +624,74 @@ int main(void)
 			cyc1 = rd_cycles();
 			dmb();
 
-			for (c = 0U; c < NUM_CH; c++) {
+			for (c = 0U; c < n_viss_ch; c++) {
 				uint32_t occ = rd32(RING_RT(ch_cq[c]) + RING_RT_OCC) & 0x1fffffU;
 				if (occ)
 					wr32(RING_RT(ch_cq[c]) + RING_RT_DB, (uint32_t)(-(int32_t)occ));
 			}
 
-			r0 = vpac_trpd_get_response(&dma->desc[CH_IN]);
-			r1 = vpac_trpd_get_response(&dma->desc[CH_OUT]);
+			r0 = vpac_trpd_get_response(&dma->desc[CH_VISS_IN]);
+			r1 = vpac_trpd_get_response(&dma->desc[CH_VISS_OUT0]);
+			if (is_nv12)
+				r2 = vpac_trpd_get_response(&dma->desc[CH_VISS_OUT1]);
 
-			shm->resp_in      = r0;
-			shm->resp_out     = r1;
+			shm->resp_in      = done ? r0 : viss_rd32((viss_iomem_t)(VPAC0_VISS_PHYS + VISS_LSE_OFF), 0x08U);
+			shm->resp_out     = done ? (r1 | r2) : viss_rd32((viss_iomem_t)(VPAC0_VISS_PHYS + VISS_LSE_OFF), 0x04U);
 			shm->hw_us        = (uint32_t)(cyc1 - cyc0) / 1000U;
-			shm->pipe0_status = viss_rd32((viss_iomem_t)VPAC0_HTS_PHYS, HTS_PIPE0_CTL);
-			if (done && r0 == 0U && r1 == 0U) {
+			shm->pipe0_status = (viss_rd32((viss_iomem_t)VPAC0_HTS_PHYS, HTS_PIPE0_CTL) & 0xfU) |
+					    ((occ0_f ? 1U : 0U) << 4) |
+					    ((occ1_f ? 1U : 0U) << 5) |
+					    ((occ2_f ? 1U : 0U) << 6) |
+					    (((viss_rd32((viss_iomem_t)VPAC0_HTS_PHYS, HTS_HWA0_PROD2C) >> 16) & 0xffU) << 8) |
+					    (((viss_rd32((viss_iomem_t)VPAC0_HTS_PHYS, HTS_HWA0_PROD3C) >> 16) & 0xffU) << 16);
+			if (done && r0 == 0U && r1 == 0U && r2 == 0U) {
 				shm->status = 0U;
 				shm->frames_ok++;
 			} else {
 				shm->status = done ? 2U : 1U;
 				shm->frames_err++;
 			}
+			dmb();
+			shm->ack_seq = seq;
+			dsb();
+		} else if (shm->cmd == VPAC_R5F_CMD_MSC) {
+			struct vpac_msc_params m;
+			uint64_t src_pa = shm->src_pa;
+			uint64_t dst_pa = shm->dst_pa;
+			uint32_t us0 = 0U, us1 = 0U, r0 = 0U, r1 = 0U, r2 = 0U, r3 = 0U;
+			int st;
+
+			memcpy(&m, (const void *)&shm->msc_params, sizeof(m));
+			st = run_msc_pass(dma, ch_echan, ch_utc, ch_cq, tx_widx,
+					  src_pa, dst_pa,
+					  m.in_width, m.in_height, m.in_stride,
+					  m.out_width, m.out_height, m.out_stride,
+					  0U, &us0, &r0, &r1);
+			if (st == 0 && (m.fmt == VPAC_MSC_FMT_NV12 || m.fmt == VPAC_MSC_FMT_NV16_NV12)) {
+				uint16_t in_str = m.in_stride ? m.in_stride : m.in_width;
+				uint16_t out_str = m.out_stride ? m.out_stride : m.out_width;
+				uint64_t uv_src = src_pa + (uint64_t)in_str * m.in_height;
+				uint64_t uv_dst = dst_pa + (uint64_t)out_str * m.out_height;
+				uint16_t uv_in_h = (m.fmt == VPAC_MSC_FMT_NV16_NV12) ? m.in_height : (uint16_t)(m.in_height / 2U);
+				uint16_t uv_out_h = (uint16_t)(m.out_height / 2U);
+				uint16_t uv_in_stride = in_str;
+
+				/* If NV16->NV12 vertical ratio exceeds MSC 4x limit, pre-skip odd UV lines in DRU1 */
+				if (uv_in_h > (uint16_t)(uv_out_h * 4U)) {
+					uv_in_h = (uint16_t)(uv_in_h / 2U);
+					uv_in_stride = (uint16_t)(uv_in_stride * 2U);
+				}
+				st = run_msc_pass(dma, ch_echan, ch_utc, ch_cq, tx_widx,
+						  uv_src, uv_dst,
+						  m.in_width, uv_in_h, uv_in_stride,
+						  m.out_width, uv_out_h, out_str,
+						  1U, &us1, &r2, &r3);
+			}
+			shm->resp_in      = r0 | r2;
+			shm->resp_out     = r1 | r3;
+			shm->hw_us        = us0 + us1;
+			shm->pipe0_status = viss_rd32((viss_iomem_t)VPAC0_HTS_PHYS, HTS_PIPE1_CTL);
+			shm->status       = (uint32_t)st;
 			dmb();
 			shm->ack_seq = seq;
 			dsb();
