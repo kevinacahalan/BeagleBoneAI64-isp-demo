@@ -129,8 +129,10 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define VPAC_SL2_OUT1_OFF    0x28000U /* NV16 UV8 plane circular buffer */
 #define VPAC_SL2_H3A_OFF     0x30000U
 #define VPAC_SL2_H3A_SIZE    0x02000U /* 8 KB linear H3A AE/AWB stats ring in SL2 */
-#define VPAC_MSC_IN_LINES    8U
-#define VPAC_MSC_OUT_LINES   4U
+#define VPAC_MSC_IN_LINES    16U
+#define VPAC_MSC_OUT_LINES   8U
+#define VPAC_MSC_IN_DEPTH    8U   /* Strictly < VPAC_MSC_IN_LINES: 8-line guard > 5-tap vertical kernel */
+#define VPAC_MSC_OUT_DEPTH   4U   /* Strictly < VPAC_MSC_OUT_LINES: 4-line guard for DMA304 drain */
 #define VPAC_SL2_MSC_IN_OFF  0x40000U
 #define VPAC_SL2_MSC_OUT_OFF 0x50000U
 

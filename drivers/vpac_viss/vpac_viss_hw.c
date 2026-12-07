@@ -1323,7 +1323,7 @@ void vpac_msc_hw_configure(viss_iomem_t msc, viss_iomem_t hts,
 
 	viss_wr32(hts, HTS_DMA32_HOP, ((viss_u32)in_h << 1) | 1U);
 	viss_wr32(hts, HTS_DMA32_PROD0, 1U);
-	viss_wr32(hts, HTS_DMA32_PROD0B, (1U << 21) | (3U << 13) | VPAC_MSC_IN_LINES);
+	viss_wr32(hts, HTS_DMA32_PROD0B, (1U << 21) | (3U << 13) | VPAC_MSC_IN_DEPTH);
 	viss_wr32(hts, HTS_DMA32_PROD0C, (2U << 8));
 	viss_wr32(hts, HTS_DMA32_SCH, ((viss_u32)utc_in_ch << 13) | (1U << 1) | 1U);
 
@@ -1332,7 +1332,7 @@ void vpac_msc_hw_configure(viss_iomem_t msc, viss_iomem_t hts,
 	viss_wr32(hts, HTS_HWA4_BW, 0U);
 	viss_wr32(hts, HTS_HWA4_CONS0, 1U);
 	viss_wr32(hts, HTS_HWA4_PROD0, 1U);
-	viss_wr32(hts, HTS_HWA4_PROD0B, (1U << 21) | (1U << 13) | VPAC_MSC_OUT_LINES);
+	viss_wr32(hts, HTS_HWA4_PROD0B, (1U << 21) | (1U << 13) | VPAC_MSC_OUT_DEPTH);
 	viss_wr32(hts, HTS_HWA4_PROD0C, 0U);
 
 	viss_wr32(hts, HTS_DMA304_C0, 1U);
