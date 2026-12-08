@@ -1,6 +1,6 @@
 # Dual CSI Camera Bring-Up (BeagleBone AI-64)
 
-This branch adds dual MIPI CSI-2 camera support on the **BeagleBone AI-64 (TDA4VM / J721E)** running BeagleBoard Debian 13 (Linux `6.18.x-k3`), coexisting cleanly with the C7x AI DDR arena overlay (`k3-j721e-beagleboneai64-c7x-ai.dtbo`).
+This document covers dual MIPI CSI-2 camera support on the **BeagleBone AI-64 (TDA4VM / J721E)** running BeagleBoard Debian 13 (Linux `6.18.x-k3`) or Yocto Poky 6.18 (`meta-ai64`).
 
 ## Hardware Configuration
 
@@ -23,7 +23,8 @@ Device tree overlays live in [`platform/beagle-linux/overlays/`](../platform/bea
 
 - `k3-j721e-beagleboneai64-csi0-imx219.dtso`
 - `k3-j721e-beagleboneai64-csi1-vd66gy.dtso`
-- `k3-j721e-beagleboneai64-c7x-ai.dtso` (unchanged; verified to merge cleanly alongside both camera overlays via `fdtoverlay`)
+
+Both overlays merge cleanly together against the base DTB (`fdtoverlay`) and preserve any other `fdtoverlays` entries already configured in `extlinux.conf`.
 
 On the BeagleBone AI-64:
 
@@ -49,4 +50,4 @@ sudo apt-get install -y python3-numpy python3-opencv
 ./tools/dual_cam_web/run.sh
 ```
 
-Then open `http://<board-ip>:8080/` (or `http://dev-bbai64.local:8080/`).
+Then open `http://<board-ip>:8080/`.

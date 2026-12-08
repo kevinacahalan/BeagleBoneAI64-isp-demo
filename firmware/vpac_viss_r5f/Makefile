@@ -1,7 +1,14 @@
-# Build tiny bare-metal Cortex-R5F ELF (j7-main-r5f0_0-fw) using arm-zephyr-eabi-gcc
-# Works natively if arm-none-eabi-gcc is installed, or via podman localhost/ai64-zephyr-sdk.
+# Build tiny bare-metal Cortex-R5F ELF (j7-main-r5f0_0-fw).
+# Auto-selects arm-none-eabi-gcc when on PATH (Debian/Ubuntu/Yocto),
+# or falls back to Zephyr SDK (e.g. podman localhost/ai64-zephyr-sdk).
 
-CROSS_COMPILE ?= /opt/toolchains/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-
+ifeq ($(origin CROSS_COMPILE), undefined)
+ifneq ($(shell command -v arm-none-eabi-gcc 2>/dev/null),)
+CROSS_COMPILE := arm-none-eabi-
+else
+CROSS_COMPILE := /opt/toolchains/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-
+endif
+endif
 CC            := $(CROSS_COMPILE)gcc
 SIZE          := $(CROSS_COMPILE)size
 OBJDUMP       := $(CROSS_COMPILE)objdump

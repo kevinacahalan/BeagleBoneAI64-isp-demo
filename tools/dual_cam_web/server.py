@@ -25,6 +25,11 @@ import numpy as np
 # Avoid competing OpenCV thread pools across two concurrent camera threads on dual-core A72
 cv2.setNumThreads(1)
 
+# Shared VPAC V4L2 M2M client lives in tools/vpac_isp/
+_VPAC_ISP_DIR = Path(__file__).resolve().parent.parent / "vpac_isp"
+if _VPAC_ISP_DIR.is_dir() and str(_VPAC_ISP_DIR) not in sys.path:
+    sys.path.insert(0, str(_VPAC_ISP_DIR))
+
 from isp import BayerIsp, FrameStats, Imx219SoftwareAE, IspSettings, compute_h3a_stats
 from vpac_m2m import (
     VPAC_LSC_TABLE_BYTES,

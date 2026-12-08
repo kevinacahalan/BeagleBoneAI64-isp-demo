@@ -2,13 +2,16 @@ obj-m := ti_vpac_viss.o
 ti_vpac_viss-objs := ti_vpac_viss_core.o vpac_viss_hw.o
 ccflags-y := -I$(src)/../vpac_viss
 
-KDIR ?= /lib/modules/$(shell uname -r)/build
+KDIR ?= $(if $(KERNEL_SRC),$(KERNEL_SRC),/lib/modules/$(shell uname -r)/build)
 PWD  := $(shell pwd)
 
 all:
 	ln -sf ti_vpac_viss.c ti_vpac_viss_core.c
 	ln -sf ../vpac_viss/vpac_viss_hw.c vpac_viss_hw.c
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
+
+modules_install:
+	$(MAKE) -C $(KDIR) M=$(PWD) modules_install
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean

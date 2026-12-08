@@ -1,0 +1,44 @@
+# Local bench notes and automation scripts (never commit).
+local-info/
+
+# Fetched third-party trees and caches.
+third_party/
+.cache/
+out/
+
+# Yocto kas-container working trees.
+platform/yocto/sources/
+platform/yocto/downloads/
+platform/yocto/build/
+platform/yocto/sstate-cache/
+kas-container
+
+# Device-tree overlay build outputs.
+platform/beagle-linux/overlays/*.dtbo
+platform/beagle-linux/overlays/*.dts.tmp
+
+# Linux kernel module build outputs and generated symlinks.
+drivers/vpac_viss_linux/ti_vpac_viss_core.c
+drivers/vpac_viss_linux/vpac_viss_hw.c
+drivers/vpac_viss_r5f/ti_vpac_viss_r5f_core.c
+drivers/vpac_viss_r5f/vpac_viss_hw.c
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.symvers
+*.order
+.*.cmd
+.tmp_versions/
+
+# Bare-metal Cortex-R5F firmware build outputs.
+firmware/vpac_viss_r5f/j7-main-r5f0_0-fw
+*.o
+*.obj
+*.out
+*.map
+
+# Python caches and live web-viewer persisted calibration state.
+__pycache__/
+*.pyc
+tools/dual_cam_web/state/

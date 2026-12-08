@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Install CSI0 (IMX219) and CSI1 (VD66GY) overlays (plus mainline 6.18 vd56g3.ko
 # if absent from the running kernel) on a BeagleBone AI-64 running Debian 6.18.
-# Preserves any existing fdtoverlays entries such as k3-j721e-beagleboneai64-c7x-ai.dtbo.
+# Preserves any existing fdtoverlays entries already configured in extlinux.conf.
 
 set -euo pipefail
 
@@ -48,12 +48,9 @@ fi
 echo "[*] Building overlays in $OVERLAY_SRC_DIR"
 make -C "$OVERLAY_SRC_DIR" all
 
-# 3. Validate all overlays together against the live base DTB
+# 3. Validate camera overlays together against the live base DTB
 if command -v fdtoverlay >/dev/null 2>&1 && [[ -f "$BASE_DTB" ]]; then
 	TEST_DTBOS=()
-	if [[ -f "$OVERLAY_SRC_DIR/k3-j721e-beagleboneai64-c7x-ai.dtbo" ]]; then
-		TEST_DTBOS+=("$OVERLAY_SRC_DIR/k3-j721e-beagleboneai64-c7x-ai.dtbo")
-	fi
 	for ov in "${CAM_OVERLAYS[@]}"; do
 		TEST_DTBOS+=("$OVERLAY_SRC_DIR/$ov")
 	done

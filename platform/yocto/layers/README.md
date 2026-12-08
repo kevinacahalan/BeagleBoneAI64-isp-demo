@@ -1,0 +1,1 @@
+`meta-ai64` builds the BeagleBone AI-64 dual CSI camera overlays (IMX219 + VD66GY), bare-metal Cortex-R5F VPAC0/VISS0+MSC0 firmware (`j7-main-r5f0_0-fw`), V4L2 M2M hardware ISP kernel modules (`ti_vpac_viss_r5f.ko` and `ti_vpac_viss.ko`), camera kernel config, and Python web viewer / benchmark tools into `ai64-camera-image`.

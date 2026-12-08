@@ -1,6 +1,6 @@
 # TI J721E (TDA4VM) VPAC0/VISS0 Hardware ISP on BeagleBone AI-64: Pure Linux A72 vs Bare-Metal R5F (`mcu2_0`) vs Software ISP
 
-This document compares two custom open-source hardware ISP implementations built and benchmarked head-to-head on live **Sony IMX219 (`1640×1232` 10-bit `RG10`)** frames on the **BeagleBone AI-64 (TDA4VM / J721E SR1.1 GP, Debian 13, Linux `6.18.55-arm64-k3-r59`)**, alongside the baseline Cortex-A72 software ISP — with **zero TI OpenVX / TIOVX / FreeRTOS / Vision Apps** and full coexistence with **dual CSI cameras (IMX219 + ST VD66GY)** and the **C7x DSP (`64800000.dsp`, `k3-j721e-beagleboneai64-c7x-ai.dtbo`)**.
+This document compares two custom open-source hardware ISP implementations built and benchmarked head-to-head on live **Sony IMX219 (`1640×1232` 10-bit `RG10`)** frames on the **BeagleBone AI-64 (TDA4VM / J721E SR1.1 GP, Debian 13, Linux `6.18.55-arm64-k3-r59`)**, alongside the baseline Cortex-A72 software ISP — with **zero TI OpenVX / TIOVX / FreeRTOS / Vision Apps** and simultaneous **dual CSI camera support (IMX219 + ST VD66GY)**.
 
 ---
 
@@ -15,7 +15,7 @@ This document compares two custom open-source hardware ISP implementations built
 - **Option 2 — Minimal Bare-Metal `mcu2_0` R5F Firmware + Linux V4L2 M2M Frontend (`firmware/vpac_viss_r5f/j7-main-r5f0_0-fw` + `drivers/vpac_viss_r5f/ti_vpac_viss_r5f.ko`)**
   - **Works on 100% stock unmodified `sysfw.itb`** (survives OS/U-Boot/sysfw upgrades untouched!).
   - **22.5 KB total bare-metal Cortex-R5F ELF** (`8.2 KB` code+rodata, zero FreeRTOS, zero OpenVX/TIOVX — ~900× smaller than TI's ~20 MB Vision Apps firmware!).
-  - Uses `MAIN_0_R5_0`'s factory-owned `VPAC_TC1` channels `204..205` (`UTC1 ch 0..1`) and a tiny non-cacheable shared-memory doorbell mailbox at `0xA2000000` (stock `5c00000.r5f` reserved memory, completely disjoint from C7x `0xAC000000` / `0x880000000`).
+  - Uses `MAIN_0_R5_0`'s factory-owned `VPAC_TC1` channels `204..205` (`UTC1 ch 0..1`) and a tiny non-cacheable shared-memory doorbell mailbox at `0xA2000000` (stock `5c00000.r5f` reserved memory, `0xA2000000–0xA23FFFFF`).
   - Exposes the **exact same standard V4L2 M2M `/dev/videoN` API** (`RG10/BA10/GRBG → YUYV/UYVY/NV16`, `MMAP` & zero-copy `DMABUF`, standard V4L2 controls) as Option 1.
 
 Both hardware options produce **100% bit-for-bit SHA256 identical** full-resolution `1640×1232` images (`39744fb91eda270e31c512109454f344c05ba2be2c4d1706b2bf31609a982576`), run the VISS0 silicon in **~3.18–3.20 ms (~310 FPS)** at **~3% A72 CPU**, and deliver full-resolution **6×6 FlexCFA demosaicing + RAWFE black-level/WB + calibrated 3×3 IMX219 D65 CCM + 513-entry hardware sRGB gamma LUT + hardware YUYV 4:2:2 packing**.
@@ -41,10 +41,10 @@ Measured on live BeagleBone AI-64 silicon (`dual-cam-web.service` paused during 
 | **Stock Unmodified `sysfw.itb`?** | Yes | Yes | **No** (requires `patch_sysfw_rm.py`) | **Yes** (verified live on stock `sysfw.itb`!) |
 | **Coprocessor / Firmware Footprint** | None | None | **0 B** firmware (`ti_vpac_viss.ko` ~29 KB) | **22.5 KB ELF** (`8.2 KB` text+rodata, 0 RTOS) |
 | **OpenVX / TIOVX / Vision Apps?** | None | None | **None** | **None** |
-| **Dual CSI + C7x DSP Coexistence** | Yes | Yes | **Verified** | **Verified** (0xA2000000–0xA23FFFFF, disjoint from C7x) |
+| **Dual CSI Coexistence** | Yes | Yes | **Verified** | **Verified** (uses stock `0xA2000000–0xA23FFFFF` R5F carveout) |
 | **Long-Run Soak Stability** | — | — | 101 / 101 frames (0 err) | **180,712 / 180,712 live frames (~3 hr soak, 0 err, 3183 µs avg)** |
 
-> **Key Bottleneck Note:** In `Zero-Copy + YUYV→BGR`, VPAC0/VISS0 finishes the entire `1640×1232` Bayer→YUYV pipeline in **3.2 ms**, while the remaining ~22.5 ms is ARM64 NEON reading 4 MB of uncached DMA `YUYV` and converting to `BGR8` for OpenCV/JPEG. Downstream pipelines that consume `YUYV` directly via `DMABUF` (e.g., hardware H.264/HEVC encoder, DSS display, or C7x DSP DMA) run at the full **~300 FPS / 3% A72 CPU** rate.
+> **Key Bottleneck Note:** In `Zero-Copy + YUYV→BGR`, VPAC0/VISS0 finishes the entire `1640×1232` Bayer→YUYV pipeline in **3.2 ms**, while the remaining ~22.5 ms is ARM64 NEON reading 4 MB of uncached DMA `YUYV` and converting to `BGR8` for OpenCV/JPEG. Downstream pipelines that consume `YUYV`/`NV16`/`NV12` directly via `DMABUF` (e.g., hardware H.264/HEVC encoder, DSS display, or hardware accelerators) run at the full **~300 FPS / 3% A72 CPU** rate.
 
 ---
 
@@ -128,13 +128,13 @@ cat /sys/devices/platform/ti-vpac-viss/stats
 
 ### Live Web Viewer Toggle
 
-Open `http://192.168.12.135:8080/` and toggle **"Hardware VPAC ISP"** in the CSI0 (Sony IMX219) controls drawer to switch live between **VPAC0/VISS0** (zero-copy `CSI0 DMABUF → VPAC0/VISS0`, **30.0 FPS** on both CSI0 and CSI1 simultaneously with cacheable `V4L2_MEMORY_FLAG_NON_COHERENT` capture buffers at `~19.7 ms` end-to-end including JPEG!) and **A72 SW ISP**.
+Open `http://<board-ip>:8080/` and toggle **"Hardware VPAC ISP"** in the CSI0 (Sony IMX219) controls drawer to switch live between **VPAC0/VISS0** (zero-copy `CSI0 DMABUF → VPAC0/VISS0`, **30.0 FPS** on both CSI0 and CSI1 simultaneously with cacheable `V4L2_MEMORY_FLAG_NON_COHERENT` capture buffers at `~19.7 ms` end-to-end including JPEG!) and **A72 SW ISP**.
 
 ---
 
 ## 5. Live Hardware ISP Controls (V4L2 M2M & Web Frontend)
 
-All 8 VPAC0/VISS0 hardware ISP stages are now live on silicon and exposed as **13 real-time V4L2 controls** in both Option 1 (`ti_vpac_viss.ko`) and Option 2 (`ti_vpac_viss_r5f.ko`), with live sliders and one-click presets (`Balanced`, `Low-Light WDR`, `Filters Off`) in `http://192.168.12.135:8080/`:
+All 8 VPAC0/VISS0 hardware ISP stages are now live on silicon and exposed as **13 real-time V4L2 controls** in both Option 1 (`ti_vpac_viss.ko`) and Option 2 (`ti_vpac_viss_r5f.ko`), with live sliders and one-click presets (`Balanced`, `Low-Light WDR`, `Filters Off`) in `http://<board-ip>:8080/`:
 
 | Hardware Stage | V4L2 Control ID | Range (Default) | Measured Silicon Effect (`1640×1232`) |
 |---|---|---|---|
@@ -170,8 +170,8 @@ All five follow-on VPAC0 hardware ISP upgrades are implemented and verified on l
    - Matches NumPy ground truth to `>99.3%` on both CSI0 and CSI1, driving 0%-A72-CPU AE/AWB with live **Average** and **Center-Weighted** metering toggles in the UI.
 4. **VPAC0 MSC0 Hardware 5-Tap 32-Phase Polyphase Scaler (`/dev/video3`, `ti-vpac-msc-r5f`):**
    - Added `V4L2_PIX_FMT_NV16` semi-planar 4:2:2 output to VISS0 (`OUT_CH2=Y8` + `OUT_CH3=UV8`, preserving full 5×5 `FCP_EE` sharpening and full vertical chroma for lossless PNG snapshots) and brought up `VPAC0 MSC0` (`0x0F1C0000`, `HTS PIPE1 / HWA4 / DMA32 / DMA304`, UTC1 ch `3..4`) inside the 16.6 KB bare-metal R5F firmware with 3 auto-selected bandwidth-matched 32-phase 5-tap filter tables (`1×..1.6×`, `1.6×..2.8×`, `2.8×..4×`).
-   - Zero-copy `CSI2RX → VISS0 (NV16) → MSC0 (NV12)` via `DMABUF`: CSI0 `1640×1232 → 820×616` and CSI1 `1120×1360 → 560×680` run in `~4.8–5.5 ms` average HW time (`GREY` 4× downscale `1640×1232 → 410×308` in `3.15 ms` HW), ready for both anti-aliased previews and direct C7x DSP AI preprocessing.
+   - Zero-copy `CSI2RX → VISS0 (NV16) → MSC0 (NV12)` via `DMABUF`: CSI0 `1640×1232 → 820×616` and CSI1 `1120×1360 → 560×680` run in `~4.8–5.5 ms` average HW time (`GREY` 4× downscale `1640×1232 → 410×308` in `3.15 ms` HW), ready for anti-aliased previews and downstream vision pipelines.
 5. **Persistent Tuning & Calibration Across Reboots:**
-   - All per-camera tuning controls, H3A metering mode, and flat-field LSC binary meshes (`state/settings.json`, `state/lsc_csi0.bin`, `state/lsc_csi1.bin`) are saved atomically and auto-loaded on startup, verified across a full `sudo reboot` with `vpac-viss-r5f.service`, `dual-cam-web.service`, and C7x DSP remoteproc coexistence intact.
+   - All per-camera tuning controls, H3A metering mode, and flat-field LSC binary meshes (`state/settings.json`, `state/lsc_csi0.bin`, `state/lsc_csi1.bin`) are saved atomically and auto-loaded on startup, verified across a full `sudo reboot` with `vpac-viss-r5f.service` and `dual-cam-web.service`.
 
 

@@ -1,0 +1,44 @@
+name: Build and Lint CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (dtc, arm-none-eabi-gcc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            device-tree-compiler \
+            gcc-arm-none-eabi \
+            libnewlib-arm-none-eabi
+
+      - name: Compile dual CSI device-tree overlays
+        run: |
+          make -C platform/beagle-linux/overlays clean all
+          test -f platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi0-imx219.dtbo
+          test -f platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi1-vd66gy.dtbo
+
+      - name: Compile bare-metal Cortex-R5F VPAC0/VISS0+MSC0 firmware
+        run: |
+          make -C firmware/vpac_viss_r5f clean all
+          test -f firmware/vpac_viss_r5f/j7-main-r5f0_0-fw
+
+      - name: Check Python syntax and shell scripts
+        run: |
+          python3 -m py_compile \
+            tools/vpac_isp/vpac_m2m.py \
+            tools/vpac_isp/benchmark_isp.py \
+            tools/vpac_isp/patch_sysfw_rm.py \
+            tools/dual_cam_web/isp.py \
+            tools/dual_cam_web/v4l2_capture.py \
+            tools/dual_cam_web/server.py
+          bash -n platform/beagle-linux/scripts/setup-cameras.sh
+          bash -n tools/dual_cam_web/run.sh

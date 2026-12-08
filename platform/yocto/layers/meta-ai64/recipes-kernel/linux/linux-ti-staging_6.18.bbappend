@@ -1,0 +1,7 @@
+# Keep split-mode main-domain R5F cores (mcu2_0) restartable after remoteproc stop,
+# and ensure CSI2RX, IMX219, VD56G3 (VD66GY), and V4L2 M2M drivers are enabled.
+FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+SRC_URI += " \
+    file://0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch \
+    file://cameras.cfg \
+"
