@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Option 2: Minimal Bare-Metal Cortex-R5F (mcu2_0 / 5c00000.r5f) VPAC0/VISS0
+ * Option 1: Minimal Bare-Metal Cortex-R5F (mcu2_0 / 5c00000.r5f) VPAC0/VISS0
  * Hardware ISP Firmware.
  *
  * - Zero FreeRTOS, zero OpenVX, zero TIOVX, zero RPMSG.
  * - Compatible with STOCK UNMODIFIED sysfw.itb (uses MAIN_0_R5_0 host 35's
  *   default VPAC_TC1 External UTC channels echan 204..205 = UTC1 ch 0..1).
- * - Shares the exact same vpac_viss_hw.c engine as Option 1 (Pure Linux A72).
+ * - Shares the exact same vpac_viss_hw.c engine as Option 2 (Pure Linux A72).
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -550,8 +550,39 @@ int main(void)
 	shm->state          = VPAC_R5F_STATE_READY;
 	dsb();
 
+/* J721E NAVSS0_MBOX_1_CLUSTER_2 (5c00000.r5f / mcu2_0 remoteproc mailbox):
+ * Linux ti,mbox-tx = FIFO 1 (R5F RX), Linux ti,mbox-rx = FIFO 0 (R5F TX).
+ */
+#define R5F_MBOX_BASE		0x31F81000U
+#define R5F_MBOX_TX_MSG		(R5F_MBOX_BASE + 0x40U) /* FIFO 0 -> Linux */
+#define R5F_MBOX_RX_MSG		(R5F_MBOX_BASE + 0x44U) /* FIFO 1 <- Linux */
+#define R5F_MBOX_RX_STATUS	(R5F_MBOX_BASE + 0xC4U) /* FIFO 1 msg count */
+#define RP_MBOX_ECHO_REQUEST	0xFFFFFF00U
+#define RP_MBOX_ECHO_REPLY	0xFFFFFF01U
+#define RP_MBOX_SHUTDOWN	0xFFFFFF14U
+#define RP_MBOX_SHUTDOWN_ACK	0xFFFFFF15U
+
 	/* Main low-latency command loop */
 	for (;;) {
+		/* Service Linux TI K3 remoteproc shutdown/echo mailbox messages */
+		if (rd32(R5F_MBOX_RX_STATUS) & 0x7FU) {
+			uint32_t mbox_msg = rd32(R5F_MBOX_RX_MSG);
+			if (mbox_msg == RP_MBOX_SHUTDOWN) {
+				for (c = 0U; c < NUM_CH; c++)
+					utc_teardown_ch(ch_echan[c], ch_utc[c], ch_psil[c]);
+				if (vpac_viss_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS) &&
+				    vpac_msc_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS))
+					tisci_set_device(VPAC0_DEV_ID, 0U); /* AUTO_OFF */
+				shm->state = VPAC_R5F_STATE_STOPPED;
+				dsb();
+				wr32(R5F_MBOX_TX_MSG, RP_MBOX_SHUTDOWN_ACK);
+				dsb();
+				break;
+			} else if (mbox_msg == RP_MBOX_ECHO_REQUEST) {
+				wr32(R5F_MBOX_TX_MSG, RP_MBOX_ECHO_REPLY);
+			}
+		}
+
 		uint32_t seq = shm->cmd_seq;
 		if (seq == shm->ack_seq)
 			continue;
@@ -568,6 +599,17 @@ int main(void)
 			dmb();
 			shm->ack_seq = seq;
 			dsb();
+			/* Wait for optional Linux TI K3 remoteproc RP_MBOX_SHUTDOWN */
+			for (;;) {
+				if (rd32(R5F_MBOX_RX_STATUS) & 0x7FU) {
+					uint32_t mbox_msg = rd32(R5F_MBOX_RX_MSG);
+					if (mbox_msg == RP_MBOX_SHUTDOWN) {
+						wr32(R5F_MBOX_TX_MSG, RP_MBOX_SHUTDOWN_ACK);
+						dsb();
+						break;
+					}
+				}
+			}
 			break;
 		}
 

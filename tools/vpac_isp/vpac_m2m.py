@@ -2,8 +2,8 @@
 """Python V4L2 M2M client for TI J721E VPAC0/VISS0 hardware ISP drivers.
 
 Works identically with:
-  - Option 1: ti-vpac-viss      (Pure Linux A72 VPAC0/VISS0 driver)
-  - Option 2: ti-vpac-viss-r5f  (Bare-metal Cortex-R5F mcu2_0 + Linux V4L2 M2M)
+  - Option 1: ti-vpac-viss-r5f  (Bare-metal Cortex-R5F mcu2_0 + Linux V4L2 M2M)
+  - Option 2: ti-vpac-viss      (Pure Linux A72 VPAC0/VISS0 driver)
 """
 from __future__ import annotations
 

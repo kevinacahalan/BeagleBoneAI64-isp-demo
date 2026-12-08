@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Head-to-head benchmark on live IMX219 1640x1232 RG10 frames:
   - A72 Software ISP (half-res 820x616 preview & full-res 1640x1232)
-  - Option 1: Pure Linux A72 V4L2 M2M VPAC0/VISS0 (ti-vpac-viss)
-  - Option 2: Bare-Metal R5F mcu2_0 + Linux V4L2 M2M (ti-vpac-viss-r5f)
+  - Option 1: Bare-Metal R5F mcu2_0 + Linux V4L2 M2M (ti-vpac-viss-r5f)
+  - Option 2: Pure Linux A72 V4L2 M2M VPAC0/VISS0 (ti-vpac-viss)
 """
 from __future__ import annotations
 

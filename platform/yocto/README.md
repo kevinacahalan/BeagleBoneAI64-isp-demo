@@ -6,8 +6,8 @@ This directory contains a `kas` configuration and the `meta-ai64` layer to build
 - **Kernel camera & R5F support:** TI `linux-ti-staging` 6.18 with `cameras.cfg` (`imx219`, `vd56g3`, `j721e-csi2rx`, `cdns-csi2rx`, `cdns-dphy-rx`, `v4l2-mem2mem`, `videobuf2-dma-contig`) plus the split-mode R5F remoteproc stop/restart fix (`0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch`).
 - **VPAC0/VISS0+MSC0 Hardware ISP:**
   - Bare-metal Cortex-R5F `mcu2_0` firmware (`/lib/firmware/j7-main-r5f0_0-fw`, compiled via `gcc-arm-none-eabi-native`)
-  - Option 2 V4L2 M2M frontend module (`ti_vpac_viss_r5f.ko`) — works on stock unmodified `sysfw.itb`
-  - Option 1 pure-Linux A72 V4L2 M2M module (`ti_vpac_viss.ko`) — for use with patched `sysfw.itb`
+  - Option 1 V4L2 M2M frontend module (`ti_vpac_viss_r5f.ko` + enabled `vpac-viss-r5f.service`) — works on stock unmodified `sysfw.itb`
+  - Option 2 pure-Linux A72 V4L2 M2M module (`ti_vpac_viss.ko`) — for use with patched eMMC `sysfw.itb`
 - **Userspace viewer & benchmarks:** `/opt/ai64-cameras/tools/{dual_cam_web,vpac_isp}`, `/usr/bin/ai64-dual-cam-web`, `v4l-utils` (`media-ctl`, `v4l2-ctl`), `python3-numpy`, and `python3-opencv`.
 
 For a side-by-side comparison with the official BeagleBoard Debian 6.18 workflow, see [`docs/OS_SETUP.md`](../../docs/OS_SETUP.md).
@@ -43,9 +43,7 @@ xz -dc platform/yocto/build/deploy-ti/images/beaglebone-ai64/ai64-camera-image-b
 Boot the board and log in as `root` (no password) over the serial console (`ttyS2`, 115200 8N1) or SSH (`ssh root@<board>`, DHCP on Ethernet with Dropbear):
 
 ```bash
-# Start bare-metal R5F mcu2_0 VPAC0/VISS0+MSC0 firmware and load V4L2 M2M frontend
-echo start > /sys/class/remoteproc/remoteproc5/state
-modprobe ti_vpac_viss_r5f
+# VPAC0/VISS0+MSC0 is already started automatically by vpac-viss-r5f.service
 cat /sys/devices/platform/ti-vpac-viss-r5f/stats
 
 # Launch the dual-camera live web viewer on port 8080

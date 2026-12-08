@@ -52,7 +52,7 @@ Download [BeagleBone AI-64 Debian 13.7 IoT, v6.18 k3](https://www.beagleboard.or
 
 Insert the microSD card, power on, and wait ~2–3 minutes for first-boot auto-resize cycles to reach SSH.
 
-### 2. Build the Bare-Metal R5F VPAC Firmware (Option 2 — Stock `sysfw.itb`)
+### 2. Build the Bare-Metal R5F VPAC Firmware (Option 1 — Stock `sysfw.itb`)
 
 On your host PC (with `gcc-arm-none-eabi` installed, or inside a Zephyr SDK container):
 
@@ -81,10 +81,11 @@ sudo reboot
 After reboot:
 
 ```bash
-# Build Option 2 V4L2 M2M frontend against running kernel headers
+# Build Option 1 V4L2 M2M frontend against running kernel headers
 make -C drivers/vpac_viss_r5f
 sudo modprobe v4l2-mem2mem videobuf2-dma-contig
-echo start | sudo tee /sys/class/remoteproc/remoteproc5/state
+RPROC=$(ls -d /sys/bus/platform/devices/5c00000.r5f/remoteproc/remoteproc* | head -n1)
+echo start | sudo tee "$RPROC/state"
 sudo insmod drivers/vpac_viss_r5f/ti_vpac_viss_r5f.ko
 cat /sys/devices/platform/ti-vpac-viss-r5f/stats
 
@@ -95,7 +96,7 @@ sudo apt-get update && sudo apt-get install -y python3-numpy python3-opencv v4l-
 
 Then open `http://<board-ip>:8080/` in a browser.
 
-> **Option 1 (Pure Linux A72 — zero R5F firmware):** If you prefer Option 1 instead of Option 2, patch `sysfw.itb` once with `tools/vpac_isp/patch_sysfw_rm.py`, reboot, build `drivers/vpac_viss_linux`, and `sudo insmod drivers/vpac_viss_linux/ti_vpac_viss.ko`. See [`docs/VPAC_ISP_COMPARISON.md`](VPAC_ISP_COMPARISON.md) for full details.
+> **Option 2 (Pure Linux A72 — zero R5F firmware):** If you prefer Option 2 instead of Option 1, patch eMMC `sysfw.itb` (`/dev/mmcblk0p1`) once with `tools/vpac_isp/patch_sysfw_rm.py`, reboot, build `drivers/vpac_viss_linux`, and `sudo insmod drivers/vpac_viss_linux/ti_vpac_viss.ko`. See [`README.md`](../README.md#deep-dive-why-sysfwitb-matters-option-2--the-emmc-boot-trap) and [`docs/VPAC_ISP_COMPARISON.md`](VPAC_ISP_COMPARISON.md) for full details.
 
 ---
 
@@ -127,16 +128,12 @@ xz -dc platform/yocto/build/deploy-ti/images/beaglebone-ai64/ai64-camera-image-b
 
 ### 3. Boot & Run Immediately
 
-Boot the board and log in as `root` (no password; DHCP on Ethernet via Dropbear SSH, or serial console `ttyS2` `115200 8N1`). Both CSI overlays, `imx219`/`vd56g3`, `/lib/firmware/j7-main-r5f0_0-fw`, `ti_vpac_viss_r5f.ko`, `ti_vpac_viss.ko`, and `/opt/ai64-cameras/tools/` are already installed:
+Boot the board and log in as `root` (no password; DHCP on Ethernet via Dropbear SSH, or serial console `ttyS2` `115200 8N1`). Both CSI overlays, `imx219`/`vd56g3`, `/lib/firmware/j7-main-r5f0_0-fw`, `ti_vpac_viss_r5f.ko` (auto-loaded via `vpac-viss-r5f.service`), `ti_vpac_viss.ko`, and `/opt/ai64-cameras/tools/` are already installed:
 
 ```bash
-# Confirm kernel and CSI media graphs
+# Confirm kernel, CSI media graphs, and VPAC0 VISS0+MSC0 hardware ISP
 uname -r
 media-ctl -p -d /dev/media0
-
-# Start bare-metal R5F mcu2_0 VPAC0/VISS0+MSC0 firmware and load V4L2 M2M frontend
-echo start > /sys/class/remoteproc/remoteproc5/state
-modprobe ti_vpac_viss_r5f
 cat /sys/devices/platform/ti-vpac-viss-r5f/stats
 
 # Launch the live dual-camera web viewer on port 8080
@@ -145,3 +142,17 @@ ai64-dual-cam-web
 
 > [!WARNING]
 > `ai64-camera-image` is a development image with passwordless `root` SSH login. Set a root password (`passwd`) or keep the board on an isolated bench network.
+
+---
+
+## Live Silicon Verification (Both OS Paths)
+
+Both OS paths have been flashed and verified end-to-end on the same BeagleBone AI-64 with live Sony IMX219 (`CSI0`) and ST VD66GY (`CSI1`) sensors on stock unmodified `sysfw.itb`:
+
+| Check | BeagleBoard Debian 13.7 (`6.18.55-arm64-k3-r59`) | Yocto Poky 6.0.4 (`6.18.51-ti`, `ai64-camera-image`) |
+| --- | --- | --- |
+| **Dual CSI overlays + sensors (`imx219` + `vd56g3`)** | **PASS** (`vd56g3.ko` via `setup-cameras.sh`, single-context `j721e-csi2rx`) | **PASS** (in-tree `vd56g3.ko` via `cameras.cfg`, multi-stream `*.ticsi2rx context 0`) |
+| **VPAC0 VISS0+MSC0 R5F boot (`vpac-viss-r5f.service`)** | **PASS** (`6,118,647` dual-cam soak frames, `0` errors) | **PASS** (auto-started on boot, `3,629` VISS0 + `3,478` MSC0 frames, `0` errors) |
+| **Clean `5c00000.r5f` remoteproc `stop` / `start`** | **PASS** | **PASS** (`offline` → `running` via `RP_MBOX_SHUTDOWN` + split-mode R5F patch) |
+| **Live `ai64-dual-cam-web` (VISS0 + MSC0 + H3A + PNG)** | **PASS** (dual 10-bit `RG10` + `BA10`, lossless PNGs) | **PASS** (dual 10-bit `RG10` + `BA10`, valid 4.68 MB CSI0 + 3.53 MB CSI1 PNGs) |
+| **`benchmark_isp.py` (`1640×1232` `RG10`, all 8 ISP stages)** | **PASS** (`3.24 ms` VISS0 HW) | **PASS** (`3.24 ms` VISS0 HW, `10.06 ms` / `99.3 FPS` full-res BGR, `15.09 ms` / `66.2 FPS` JPEG) |

@@ -1,0 +1,12 @@
+[Unit]
+Description=TI J721E VPAC0/VISS0+MSC0 Bare-Metal R5F (mcu2_0) Hardware ISP
+After=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'RPROC=$(ls -d /sys/bus/platform/devices/5c00000.r5f/remoteproc/remoteproc* 2>/dev/null | head -n1); [ -n "$RPROC" ] || exit 1; if [ "$(cat "$RPROC/state")" != "running" ]; then echo start > "$RPROC/state"; sleep 0.3; fi; modprobe ti_vpac_viss_r5f'
+ExecStop=/bin/sh -c 'modprobe -r ti_vpac_viss_r5f || true'
+
+[Install]
+WantedBy=multi-user.target

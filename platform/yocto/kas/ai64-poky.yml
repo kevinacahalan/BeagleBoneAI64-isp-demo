@@ -62,8 +62,9 @@ local_conf_header:
     # (bb_org-6_12). Use TI's 6.18 staging kernel and U-Boot 2026.01 instead,
     # which includes mainline CSI2RX, IMX219, and VD56G3/VD66GY camera drivers.
     TI_PREFERRED_BSP = "ti-6_18"
-    # Ensure OpenCV builds Python 3 bindings (python3-opencv) for the web viewer and benchmarks.
-    PACKAGECONFIG:append:pn-opencv = " python3"
+    # Build a minimal headless OpenCV with Python 3 + JPEG/PNG bindings (no GTK/GStreamer/X11 bloat).
+    PACKAGECONFIG:pn-opencv = "python3 jpeg png"
+    PACKAGECONFIG:remove:pn-opencv = "gtk gstreamer gphoto2 gapi eigen tiff samples tbb libav v4l libv4l"
     # git.ti.com does not always answer. TI mirrors these trees on GitHub,
     # and the pinned SRCREVs are there too.
     KERNEL_GIT_URI = "git://github.com/TexasInstruments/ti-linux-kernel.git"

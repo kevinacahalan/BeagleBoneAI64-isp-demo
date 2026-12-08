@@ -4,8 +4,8 @@ DMA channels & rings (252..267) to Linux A72 (host 12) while keeping 172..251
 (all 32 VPAC_TC0 + 48 VPAC_TC1 channels) on MAIN_0_R5_0 (host 35).
 
 This allows BOTH:
-  - Option 1: pure Linux A72 VPAC/VISS kernel driver (using channels 252..267)
-  - Option 2: bare-metal MAIN_0_R5_0 (mcu2_0) VPAC/VISS firmware (using 172..251)
+  - Option 1: bare-metal MAIN_0_R5_0 (mcu2_0) VPAC/VISS firmware (using 172..251)
+  - Option 2: pure Linux A72 VPAC/VISS kernel driver (using channels 252..267)
 to run cleanly on the same J721E GP board without rebuilding U-Boot SPL.
 """
 

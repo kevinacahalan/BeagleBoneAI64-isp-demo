@@ -225,6 +225,7 @@ class MediaCameraInfo:
     sensor_entity: str
     sensor_subdev: str
     bridge_entity: str
+    csi2rx_entity: Optional[str] = None
 
 
 def discover_cameras() -> dict[str, MediaCameraInfo]:
@@ -261,14 +262,16 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
         if cur_name is not None:
             entities.append((cur_name, cur_node))
 
-        sensor_entity = sensor_subdev = bridge_entity = video_dev = None
+        sensor_entity = sensor_subdev = bridge_entity = csi2rx_entity = video_dev = None
         for name, node in entities:
             if name.startswith("imx219 ") or name.startswith("vd56g3 ") or name.startswith("vd66gy "):
                 sensor_entity = name
                 sensor_subdev = node
             elif name.startswith("cdns_csi2rx"):
                 bridge_entity = name
-            elif name == "j721e-csi2rx" and node and node.startswith("/dev/video"):
+            elif name.endswith(".ticsi2rx") and node and node.startswith("/dev/v4l-subdev"):
+                csi2rx_entity = name
+            elif (name == "j721e-csi2rx" or name.endswith(".ticsi2rx context 0")) and node and node.startswith("/dev/video"):
                 video_dev = node
 
         if not (sensor_entity and sensor_subdev and bridge_entity and video_dev):
@@ -284,6 +287,7 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
                 sensor_entity=sensor_entity,
                 sensor_subdev=sensor_subdev,
                 bridge_entity=bridge_entity,
+                csi2rx_entity=csi2rx_entity,
             )
         elif sensor_entity.startswith("vd56g3") or sensor_entity.startswith("vd66gy"):
             found["csi1"] = MediaCameraInfo(
@@ -295,13 +299,17 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
                 sensor_entity=sensor_entity,
                 sensor_subdev=sensor_subdev,
                 bridge_entity=bridge_entity,
+                csi2rx_entity=csi2rx_entity,
             )
     return found
 
 
 def configure_media_pipeline(info: MediaCameraInfo, mbus_fmt: str, width: int, height: int) -> None:
-    """Program sensor source pad and Cadence CSI2RX bridge sink pad via media-ctl."""
-    for ent, pad in [(info.sensor_entity, 0), (info.bridge_entity, 0)]:
+    """Program sensor source pad, Cadence CSI2RX bridge, and TI CSI2RX subdev (if multistream)."""
+    targets = [(info.sensor_entity, 0), (info.bridge_entity, 0)]
+    if info.csi2rx_entity:
+        targets.append((info.csi2rx_entity, 0))
+    for ent, pad in targets:
         cmd = [
             "media-ctl",
             "-d",

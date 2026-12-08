@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Option 2: Linux V4L2 M2M Frontend for Bare-Metal Cortex-R5F (mcu2_0)
+ * Option 1: Linux V4L2 M2M Frontend for Bare-Metal Cortex-R5F (mcu2_0)
  * VPAC0/VISS0 Hardware ISP Firmware (j7-main-r5f0_0-fw).
  *
- * Exposes the exact same V4L2 M2M API (/dev/videoN, RG10/GRBG -> YUYV/UYVY,
- * WB/gain/black-level/gamma/CCM controls) as Option 1 (ti_vpac_viss.ko),
+ * Exposes the exact same V4L2 M2M API (/dev/videoN, RG10/BA10/GRBG -> YUYV/UYVY/NV16,
+ * WB/gain/black-level/gamma/CCM controls) as Option 2 (ti_vpac_viss.ko),
  * while running VPAC0/VISS0 + VPAC_TC1 UTC1 ch 0..1 on mcu2_0 so it works on
  * STOCK UNMODIFIED sysfw.itb.
  */
@@ -1255,10 +1255,10 @@ static void __exit ti_vpac_viss_r5f_exit(void)
 	flush_workqueue(dev->wq);
 	destroy_workqueue(dev->wq);
 
-	/* Ask R5F firmware to tear down UTC channels & power off VPAC0 cleanly */
-	mutex_lock(&dev->rpc_lock);
-	r5f_send_cmd(dev, VPAC_R5F_CMD_SHUTDOWN, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL);
-	mutex_unlock(&dev->rpc_lock);
+	/* Leave R5F firmware idle and ready so modprobe can re-attach without
+	 * restarting remoteproc. Stopping 5c00000.r5f via remoteproc sends
+	 * RP_MBOX_SHUTDOWN, which tears down VPAC0 UTC channels cleanly.
+	 */
 
 	if (dev->sl2_h3a_io)
 		iounmap(dev->sl2_h3a_io);
@@ -1271,5 +1271,5 @@ static void __exit ti_vpac_viss_r5f_exit(void)
 module_init(ti_vpac_viss_r5f_init);
 module_exit(ti_vpac_viss_r5f_exit);
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("BeagleBoneAI64-vpac-isp");
+MODULE_AUTHOR("BeagleBoneAI64-isp-camera-demo");
 MODULE_DESCRIPTION("Linux V4L2 M2M frontend for bare-metal mcu2_0 R5F VPAC0/VISS0 ISP");

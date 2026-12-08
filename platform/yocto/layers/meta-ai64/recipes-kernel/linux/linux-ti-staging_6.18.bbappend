@@ -5,3 +5,4 @@ SRC_URI += " \
     file://0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch \
     file://cameras.cfg \
 "
+KERNEL_CONFIG_FRAGMENTS:append = " ${UNPACKDIR}/cameras.cfg"

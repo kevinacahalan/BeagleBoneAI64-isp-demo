@@ -4,8 +4,8 @@
  * hardware programming engine.
  *
  * Shared verbatim between:
- *   - Option 1: Pure Linux A72 V4L2 M2M kernel driver (ti_vpac_viss.ko)
- *   - Option 2: Bare-metal Cortex-R5F mcu2_0 firmware (j7-main-r5f0_0-fw)
+ *   - Option 1: Bare-metal Cortex-R5F mcu2_0 firmware (j7-main-r5f0_0-fw)
+ *   - Option 2: Pure Linux A72 V4L2 M2M kernel driver (ti_vpac_viss.ko)
  */
 #ifndef VPAC_VISS_HW_H
 #define VPAC_VISS_HW_H

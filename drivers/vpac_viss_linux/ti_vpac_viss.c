@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Option 1: Pure Linux A72 V4L2 M2M Driver for TI J721E (TDA4VM) VPAC0/VISS0.
+ * Option 2: Pure Linux A72 V4L2 M2M Driver for TI J721E (TDA4VM) VPAC0/VISS0.
  *
  * Drives VPAC0/VISS0 + HTS + VPAC0_DRU1 (VPAC_TC1 External UTC) directly from
  * Linux ARM Cortex-A72 with zero R5F firmware, zero OpenVX/TIOVX, and zero RPMSG.
@@ -1142,5 +1142,5 @@ static void __exit ti_vpac_viss_exit(void)
 module_init(ti_vpac_viss_init);
 module_exit(ti_vpac_viss_exit);
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("BeagleBoneAI64-vpac-isp");
+MODULE_AUTHOR("BeagleBoneAI64-isp-camera-demo");
 MODULE_DESCRIPTION("Pure Linux A72 V4L2 M2M ISP driver for TI J721E VPAC0/VISS0");

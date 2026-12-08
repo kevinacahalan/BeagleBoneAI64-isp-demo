@@ -38,16 +38,9 @@ do_install () {
 RDEPENDS:${PN} = " \
     bash \
     python3-core \
-    python3-ctypes \
-    python3-datetime \
-    python3-fcntl \
-    python3-json \
-    python3-logging \
-    python3-mime \
-    python3-netserver \
+    python3-modules \
     python3-numpy \
     python3-opencv \
-    python3-threading \
     v4l-utils \
 "
 
