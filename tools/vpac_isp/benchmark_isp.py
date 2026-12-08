@@ -247,19 +247,51 @@ def bench_vpac(raw: bytes, w: int, h: int, iters: int, label: str):
     return results
 
 
+def capture_live_raw(out_path: str, width: int, height: int, isp_dir: str) -> bytes:
+    """Discover CSI0 IMX219, configure media pads, and capture one live RG10 frame."""
+    if isp_dir not in sys.path:
+        sys.path.insert(0, isp_dir)
+    from v4l2_capture import V4L2MmapCapture, configure_media_pipeline, discover_cameras
+
+    cams = discover_cameras()
+    if "csi0" not in cams:
+        raise RuntimeError(f"CSI0 IMX219 not found via media-ctl (discovered: {list(cams)})")
+    info = cams["csi0"]
+    configure_media_pipeline(info, "SRGGB10_1X10", width, height)
+    cap = V4L2MmapCapture(info.video_dev, width, height, "RG10", num_buffers=4)
+    try:
+        cap.open_and_start()
+        raw = None
+        for _ in range(5):
+            raw = cap.read_frame(timeout_s=2.0)
+    finally:
+        cap.close()
+    if raw is None or len(raw) < width * height * 2:
+        raise RuntimeError(f"Failed to capture live RG10 frame from {info.video_dev}")
+    raw = raw[: width * height * 2]
+    Path(out_path).write_bytes(raw)
+    print(f"[capture] Saved {len(raw)} bytes from {info.video_dev} ({info.sensor_entity}) -> {out_path}")
+    return raw
+
+
 if __name__ == "__main__":
+    default_isp_dir = str(Path(__file__).resolve().parent.parent / "dual_cam_web")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--raw", default="/home/kevinc/vpac_build/imx219_live.raw")
+    ap.add_argument("--raw", default="/tmp/imx219_live.raw", help="Path to 16-bit unpacked RG10 raw frame")
+    ap.add_argument("--capture", action="store_true", help="Auto-discover CSI0 IMX219, configure media pads, and capture --raw first")
     ap.add_argument("--width", type=int, default=1640)
     ap.add_argument("--height", type=int, default=1232)
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--mode", choices=["sw", "vpac"], required=True)
     ap.add_argument("--label", default="VPAC")
-    ap.add_argument("--isp-dir", default="/home/kevinc/dual_cam_web")
+    ap.add_argument("--isp-dir", default=default_isp_dir)
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
-    raw = open(args.raw, "rb").read(args.width * args.height * 2)
+    if args.capture:
+        raw = capture_live_raw(args.raw, args.width, args.height, args.isp_dir)
+    else:
+        raw = open(args.raw, "rb").read(args.width * args.height * 2)
     if args.mode == "sw":
         res = bench_sw_isp(raw, args.width, args.height, args.iters, args.isp_dir)
     else:

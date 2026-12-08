@@ -1,0 +1,14 @@
+[Unit]
+Description=BeagleBone AI-64 Dual CSI Camera Web Viewer
+After=network-online.target vpac-viss-r5f.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ai64-cameras/tools/dual_cam_web
+ExecStart=/opt/ai64-cameras/tools/dual_cam_web/run.sh --port 8080
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

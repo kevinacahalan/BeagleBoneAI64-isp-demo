@@ -10,7 +10,7 @@ This document compares two custom open-source hardware ISP implementations built
 
 - **Option 1 *(Recommended)* — Minimal Bare-Metal `mcu2_0` R5F Firmware + Linux V4L2 M2M Frontend (`firmware/vpac_viss_r5f/j7-main-r5f0_0-fw` + `drivers/vpac_viss_r5f/ti_vpac_viss_r5f.ko`)**
   - **Works on 100% stock unmodified `sysfw.itb`** (survives OS/U-Boot/sysfw upgrades untouched!).
-  - **~22.5 KB total bare-metal Cortex-R5F ELF** (`~16.6 KB` code+rodata with VISS0+H3A+MSC0, zero FreeRTOS, zero OpenVX/TIOVX — ~900× smaller than TI's ~20 MB Vision Apps firmware!).
+  - **~32 KB total bare-metal Cortex-R5F ELF** (`~16.9 KB` code+rodata with VISS0+H3A+MSC0, zero FreeRTOS, zero OpenVX/TIOVX — ~600× smaller than TI's ~20 MB Vision Apps firmware!).
   - Uses `MAIN_0_R5_0`'s factory-owned `VPAC_TC1` channels `204..208` (`UTC1 ch 0..4`) and a tiny non-cacheable shared-memory doorbell mailbox at `0xA2000000` (stock `5c00000.r5f` reserved memory, `0xA2000000–0xA23FFFFF`).
   - Exposes standard V4L2 M2M `/dev/videoN` devices for **both VISS0** (`RG10/BA10/GRBG → YUYV/UYVY/NV16`) and **MSC0** (`NV16/NV12/GREY` hardware polyphase scaler) with `MMAP` & zero-copy `DMABUF`.
 - **Option 2 *(Advanced)* — Pure Linux A72 V4L2 M2M Driver (`drivers/vpac_viss_linux/ti_vpac_viss.ko`)**
@@ -21,7 +21,7 @@ This document compares two custom open-source hardware ISP implementations built
 Both hardware options produce **100% bit-for-bit SHA256 identical** full-resolution `1640×1232` images (`39744fb91eda270e31c512109454f344c05ba2be2c4d1706b2bf31609a982576`), run the VISS0 silicon in **~3.18–3.20 ms (~310 FPS)** at **~3% A72 CPU**, and deliver full-resolution **6×6 FlexCFA demosaicing + RAWFE black-level/WB + calibrated 3×3 IMX219 D65 CCM + 513-entry hardware sRGB gamma LUT + hardware YUYV/NV16 packing**.
 
 **Recommendation:**
-- Use **Option 1 (Bare-Metal R5F `mcu2_0`)** for production/daily use on BeagleBone AI-64: identical silicon speed (`+0.15 ms` RPC overhead), identical pixel output, zero `sysfw.itb` modification, survives firmware updates, includes MSC0 hardware scaling, and is only ~22.5 KB of auditable C/ASM.
+- Use **Option 1 (Bare-Metal R5F `mcu2_0`)** for production/daily use on BeagleBone AI-64: identical silicon speed (`+0.17 ms` / `174 µs` RPC overhead), identical pixel output, zero `sysfw.itb` modification, survives firmware updates, includes MSC0 hardware scaling, and is only ~32 KB of auditable C/ASM (`~16.9 KB` `.text`).
 - Use **Option 2 (Pure Linux A72)** when you want zero coprocessor involvement or want to leave `mcu2_0` completely free for another real-time workload and don't mind maintaining a patched `sysfw.itb` on eMMC.
 
 ---
@@ -36,15 +36,25 @@ Measured on live BeagleBone AI-64 silicon (`dual-cam-web.service` paused during 
 | **Zero-Copy V4L2 M2M (`RG10 → YUYV`)** | — | — | **3.40 ms** (`293.7 FPS`, `+174 µs` IPC) | **3.25 ms** (`307.2 FPS`) |
 | **Latency p50 / p95 (Zero-Copy)** | 26.44 / 26.97 ms | 119.74 / 121.16 ms | **3.40 / 3.42 ms** | **3.25 / 3.26 ms** |
 | **A72 CPU Usage (ISP Stage Only)** | 100.1% (1 core) / 50.6% sys | 99.5% (1 core) / 50.6% sys | **2.9% (1 core) / 3.0% sys** | **3.1% (1 core) / 4.7% sys** |
-| **Full-Res `1640×1232` → `BGR8` (OpenCV)** | N/A (half-res only) | **119.65 ms** (`8.0 FPS`) | **26.30 ms** (`38.0 FPS`, **4.5× faster**) | **25.79 ms** (`38.8 FPS`, **4.6× faster**) |
+| **Full-Res `1640×1232` → `BGR8` (OpenCV)** | N/A (half-res only) | **119.65 ms** (`8.4 FPS`) | **26.30 ms** (`38.0 FPS`, **4.5× faster**) | **25.79 ms** (`38.8 FPS`, **4.6× faster**) |
 | **Image Pipeline Quality** | 2×2 bin (¼ pixels), no CCM | OpenCV bilinear, no CCM | **Full-res 6×6 FlexCFA + 3×3 D65 CCM + 513-pt sRGB LUT** | **Identical (same SHA256)** |
 | **Stock Unmodified `sysfw.itb`?** | Yes | Yes | **Yes** (verified live on stock `sysfw.itb`!) | **No** (requires `patch_sysfw_rm.py` on eMMC) |
-| **Coprocessor / Firmware Footprint** | None | None | **~22.5 KB ELF** (`~16.6 KB` text w/ VISS0+MSC0, 0 RTOS) | **0 B** firmware (`ti_vpac_viss.ko` ~29 KB) |
+| **Coprocessor / Firmware Footprint** | None | None | **~32 KB ELF** (`~16.9 KB` `.text` w/ VISS0+H3A+MSC0, 0 RTOS) | **0 B** firmware (`ti_vpac_viss.ko` ~29 KB) |
 | **OpenVX / TIOVX / Vision Apps?** | None | None | **None** | **None** |
 | **Dual CSI Coexistence** | Yes | Yes | **Verified** (uses stock `0xA2000000–0xA23FFFFF` R5F carveout) | **Verified** |
 | **Long-Run Soak Stability** | — | — | **6,118,647+ live frames (0 err, 2780 µs avg dual-cam)** | 101 / 101 frames (0 err) |
 
-> **Key Bottleneck Note:** In `Zero-Copy + YUYV→BGR`, VPAC0/VISS0 finishes the entire `1640×1232` Bayer→YUYV pipeline in **3.2 ms**, while the remaining ~22.5 ms is ARM64 NEON reading 4 MB of uncached DMA `YUYV` and converting to `BGR8` for OpenCV/JPEG. Downstream pipelines that consume `YUYV`/`NV16`/`NV12` directly via `DMABUF` (e.g., hardware H.264/HEVC encoder, DSS display, or hardware accelerators) run at the full **~300 FPS / 3% A72 CPU** rate.
+> **Key Bottleneck Note:** In the initial uncached DMA benchmark above (`26.30 ms`), VPAC0/VISS0 finished the entire `1640×1232` Bayer→YUYV pipeline in **3.2 ms**, while ARM64 NEON spent ~22.5 ms reading 4 MB of uncached DMA `YUYV` and converting to `BGR8`. Enabling cacheable `V4L2_MEMORY_FLAG_NON_COHERENT` capture buffers (now the default) cut full-res `1640×1232 → BGR8` to **`9.96 ms` (`100.3 FPS`, `8.7×` faster than single-threaded `cv2.setNumThreads(1)` A72 SW ISP at `86.91 ms` on Yocto 6.18)**. Note that `benchmark_isp.py` runs with default `glbce_strength=0` (7 active pixel stages; enabling GLBCE local WDR adds ~15 µs). Downstream pipelines that consume `YUYV`/`NV16`/`NV12` directly via `DMABUF` run at the full **~225–308 FPS** hardware rate.
+
+### Reproducing the Benchmark
+
+Stop `ai64-dual-cam-web` (or `dual-cam-web.service`) so CSI0 is free, then run `benchmark_isp.py --capture` — it auto-discovers CSI0 IMX219 via `media-ctl` (works on both Debian single-context and Yocto multi-stream `j721e-csi2rx` regardless of `/dev/videoN` order), configures the sensor/bridge pads, captures one live `1640×1232` `RG10` frame, and benchmarks both paths against that exact frame:
+
+```bash
+# On Debian (from repo root) — on Yocto, use /opt/ai64-cameras/tools/vpac_isp/benchmark_isp.py
+python3 tools/vpac_isp/benchmark_isp.py --capture --raw /tmp/imx219_live.raw --iters 30 --mode sw
+python3 tools/vpac_isp/benchmark_isp.py --raw /tmp/imx219_live.raw --iters 100 --mode vpac
+```
 
 ---
 
@@ -59,12 +69,12 @@ IMX219 CSI0 (/dev/video0, RG10 1640x1232)
 VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> SL2 28-line circular buffer)
    │  HTS DMA0 -> HWA0 (20-line preload / 19-line postload for full 15-line VISS pipe)
    ▼
-VISS0 Full Hardware Pipeline (~3.24 ms total @ 1640x1232):
+VISS0 Hardware Pipeline (~3.24 ms @ 1640x1232, 7 default stages; GLBCE +~15 us when enabled):
    1. RAWFE OTFDPC  (0x0F0A0158..0178, tunable hot/dead pixel removal 0..100)
    2. RAWFE 2D LSC  (0x0F0A017C + 0x0F0A8000, 64x64 Q8+1 radial + R/B color-shading mesh 0..100)
    3. RAWFE WB2     (Black-Level 0..128 + U13Q9 10->12b + live AWB/manual R/B gain)
    4. VISS NSF4V    (0x0F0C0000, 3-level multi-band wavelet spatial denoiser 0..100)
-   5. VISS GLBCE    (0x0F083800, Iridix local WDR tone mapping + perceptual LUTs 0..100)
+   5. VISS GLBCE    (0x0F083800, Iridix local WDR tone mapping + perceptual LUTs 0..100, off by default)
    6. FCP FlexCFA   (0x0F088000, directional 6x6 S9Q8 Bayer -> 12-bit RGB)
    7. FCP FlexCC    (0x0F090000, 3x3 D65 CCM + dynamic 513-pt Gamma/Contrast LUT + BT.601 RGB2YUV w/ Saturation 0..200%)
    8. FCP EE (YES)  (0x0F0D0000, 12-bit MSB-aligned 5x5 halo-free edge sharpener 0..100)
@@ -91,7 +101,7 @@ Key J721E hardware quirks discovered and verified on live silicon:
 |---|---|---|
 | Shared VISS0 HW Engine | `drivers/vpac_viss/vpac_viss_hw.{h,c}` | OS-independent RAWFE/CFA/FCC/LSE/HTS/TR9 engine (used by both options) |
 | Shared R5F IPC Header | `drivers/vpac_viss/vpac_r5f_ipc.h` | Shared-memory doorbell struct at `0xA2000000` |
-| **Option 1** R5F Firmware | `firmware/vpac_viss_r5f/` | ~22.5 KB bare-metal Cortex-R5F ELF (`j7-main-r5f0_0-fw`) |
+| **Option 1** R5F Firmware | `firmware/vpac_viss_r5f/` | ~32 KB bare-metal Cortex-R5F ELF (`j7-main-r5f0_0-fw`, ~16.9 KB `.text`) |
 | **Option 1** Linux Frontend | `drivers/vpac_viss_r5f/ti_vpac_viss_r5f.c` | Linux V4L2 M2M frontend talking to `mcu2_0` (`ti_vpac_viss_r5f.ko`) |
 | **Option 2** Linux Driver | `drivers/vpac_viss_linux/ti_vpac_viss.c` | Pure Linux A72 V4L2 M2M driver (`ti_vpac_viss.ko`) |
 | **Option 2** `sysfw.itb` Patcher | `tools/vpac_isp/patch_sysfw_rm.py` | Reassigns `VPAC_TC1` `echan 252..267` from `MAIN_0_R5_0` to Linux A72 |
@@ -105,34 +115,19 @@ Key J721E hardware quirks discovered and verified on live silicon:
 # Build bare-metal R5F firmware (host with gcc-arm-none-eabi / zephyr SDK)
 make -C firmware/vpac_viss_r5f
 
-# On BeagleBone AI-64:
+# On BeagleBone AI-64 (or use ./platform/beagle-linux/scripts/install-beagle.sh for persistent systemd setup):
 sudo cp firmware/vpac_viss_r5f/j7-main-r5f0_0-fw /lib/firmware/j7-main-r5f0_0-fw
 make -C drivers/vpac_viss_r5f
-sudo modprobe v4l2-mem2mem videobuf2-dma-contig
+sudo modprobe -a v4l2-mem2mem videobuf2-dma-contig
 RPROC=$(ls -d /sys/bus/platform/devices/5c00000.r5f/remoteproc/remoteproc* | head -n1)
-echo start | sudo tee "$RPROC/state"
+[ "$(cat "$RPROC/state")" = "running" ] || echo start | sudo tee "$RPROC/state"
 sudo insmod drivers/vpac_viss_r5f/ti_vpac_viss_r5f.ko
 cat /sys/devices/platform/ti-vpac-viss-r5f/stats
 ```
 
 ### Running Option 2 (Pure Linux A72 — Patched eMMC `sysfw.itb`)
 
-> **Important (eMMC vs. microSD):** On BeagleBone AI-64, ROM loads `tiboot3.bin` and `sysfw.itb` from onboard eMMC (`/dev/mmcblk0p1`) by default even when booting Linux from microSD. Patch `/dev/mmcblk0p1/sysfw.itb` (keeping a `sysfw.itb.stock` backup) unless you hold the `BOOT` button to boot SPL from microSD. See [`README.md`](../README.md#deep-dive-why-sysfwitb-matters-option-2--the-emmc-boot-trap) for the full byte-level explanation.
-
-```bash
-# Patch eMMC sysfw.itb once (keep permanent stock backup!):
-sudo mkdir -p /mnt/emmc_boot && sudo mount /dev/mmcblk0p1 /mnt/emmc_boot
-sudo cp -n /mnt/emmc_boot/sysfw.itb /mnt/emmc_boot/sysfw.itb.stock
-python3 tools/vpac_isp/patch_sysfw_rm.py /mnt/emmc_boot/sysfw.itb.stock /tmp/sysfw.itb.patched
-sudo cp /tmp/sysfw.itb.patched /mnt/emmc_boot/sysfw.itb
-sync && sudo umount /mnt/emmc_boot && sudo reboot
-
-# After reboot, on BeagleBone AI-64:
-make -C drivers/vpac_viss_linux
-sudo modprobe v4l2-mem2mem videobuf2-dma-contig
-sudo insmod drivers/vpac_viss_linux/ti_vpac_viss.ko
-cat /sys/devices/platform/ti-vpac-viss/stats
-```
+Option 2 requires patching `sysfw.itb` on onboard eMMC (`/dev/mmcblk0p1`) and moving `/lib/firmware/j7-main-r5f0_0-fw` aside so `remoteproc` `auto_boot` leaves `mcu2_0` completely free. Follow the complete Debian and Yocto instructions (including `/etc/modules-load.d` persistence and `BOOT`-button recovery) in **[`docs/SYSFW.md` §4](SYSFW.md#4-complete-option-2-setup-pure-linux-a72-ti_vpac_vissko)**.
 
 ### Live Web Viewer Toggle
 
@@ -158,7 +153,7 @@ All 8 VPAC0/VISS0 hardware ISP stages are now live on silicon and exposed as **1
 | **Color Matrix (`FCP CCM`)** | `VPAC_CID_CCM_ENABLE` (`0x00981904`) | `0..1` (`1`) | IMX219 D65 3×3 S12Q8 color correction matrix toggle |
 | **White Balance & Gain** | `RED_BALANCE` / `BLUE_BALANCE` / `GAIN` | `100..4000` (`1000`) | Live RAWFE WB2 U13Q9 per-channel gains (`1000 = 1.000×`) |
 
-All 8 stages combined execute on VISS0 silicon in **3.24 ms** (`~308 FPS` silicon capacity, **30.0 FPS** end-to-end live MJPEG stream, `frames_err=0`) with differential per-frame caching (`vpac_viss_hw_apply_frame`) so steady-state register writes take ~1 µs and heavy LUT/mesh blocks only reprogram when a slider moves.
+The 7 default active stages execute on VISS0 silicon in **3.24 ms** (`~308 FPS` silicon capacity, **30.0 FPS** end-to-end live MJPEG stream, `frames_err=0`; enabling GLBCE local WDR adds ~15 µs) with differential per-frame caching (`vpac_viss_hw_apply_frame`) so steady-state register writes take ~1 µs and heavy LUT/mesh blocks only reprogram when a slider moves.
 
 ---
 

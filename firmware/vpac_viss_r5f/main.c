@@ -550,7 +550,7 @@ int main(void)
 	shm->state          = VPAC_R5F_STATE_READY;
 	dsb();
 
-/* J721E NAVSS0_MBOX_1_CLUSTER_2 (5c00000.r5f / mcu2_0 remoteproc mailbox):
+/* J721E mailbox0_cluster1 (0x31F81000, 5c00000.r5f / mcu2_0 remoteproc mailbox):
  * Linux ti,mbox-tx = FIFO 1 (R5F RX), Linux ti,mbox-rx = FIFO 0 (R5F TX).
  */
 #define R5F_MBOX_BASE		0x31F81000U

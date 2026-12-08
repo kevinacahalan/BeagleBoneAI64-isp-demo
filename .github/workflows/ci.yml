@@ -34,6 +34,7 @@ jobs:
       - name: Check Python syntax and shell scripts
         run: |
           python3 -m py_compile \
+            tools/gen_charts.py \
             tools/vpac_isp/vpac_m2m.py \
             tools/vpac_isp/benchmark_isp.py \
             tools/vpac_isp/patch_sysfw_rm.py \
@@ -41,4 +42,5 @@ jobs:
             tools/dual_cam_web/v4l2_capture.py \
             tools/dual_cam_web/server.py
           bash -n platform/beagle-linux/scripts/setup-cameras.sh
+          bash -n platform/beagle-linux/scripts/install-beagle.sh
           bash -n tools/dual_cam_web/run.sh

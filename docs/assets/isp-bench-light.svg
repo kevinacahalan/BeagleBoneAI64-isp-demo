@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-label="BeagleBone AI-64 VPAC0/VISS0 Hardware ISP vs Cortex-A72 Software ISP Benchmark">
+  <defs>
+    <style>
+      .title { font: 700 16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .sec { font: 600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .lbl { font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .val { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .note { font: 400 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="920" height="420" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="24" y="34" class="title" fill="#1f2328">BeagleBone AI-64 Silicon: VPAC0/VISS0 Hardware vs. A72 Software ISP</text>
+  <text x="24" y="54" class="subtitle" fill="#656d76">Same live IMX219 1640×1232 10-bit RG10 frame · Yocto Poky 6.18 (6.18.51-ti) · Lower is better</text>
+  <rect x="652" y="22" width="12" height="12" rx="3" fill="#8c959f"/>
+  <text x="670" y="32" class="note" fill="#1f2328">A72 SW ISP</text>
+  <rect x="756" y="22" width="12" height="12" rx="3" fill="#1a7f37"/>
+  <text x="774" y="32" class="note" fill="#1f2328">VPAC0 HW (Option 1)</text>
+  <rect x="24" y="72" width="430" height="314" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="40" y="98" class="sec" fill="#1f2328">Frame Latency (ms) &amp; Throughput (FPS)</text>
+  <text x="40" y="124" class="lbl" fill="#1f2328">ISP Stage Only (Zero-Copy)</text>
+  <text x="438" y="124" text-anchor="end" class="note" fill="#0969da">19.5× faster · 3.24 ms VISS0 silicon</text>
+  <rect x="40" y="132" width="242" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="40" y="132" width="221.4" height="16" rx="4" fill="#8c959f"/>
+  <text x="438" y="144" text-anchor="end" class="val" fill="#656d76">86.91 ms (11.5 FPS)</text>
+  <rect x="40" y="154" width="242" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="40" y="154" width="11.3" height="16" rx="4" fill="#1a7f37"/>
+  <text x="438" y="166" text-anchor="end" class="val" fill="#1a7f37">4.45 ms (224.6 FPS)</text>
+  <text x="40" y="210" class="lbl" fill="#1f2328">Full-Res 1640×1232 → BGR8</text>
+  <text x="438" y="210" text-anchor="end" class="note" fill="#0969da">8.7× faster · 7-stage HW vs 1T SW</text>
+  <rect x="40" y="218" width="242" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="40" y="218" width="221.4" height="16" rx="4" fill="#8c959f"/>
+  <text x="438" y="230" text-anchor="end" class="val" fill="#656d76">86.91 ms (11.5 FPS)</text>
+  <rect x="40" y="240" width="242" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="40" y="240" width="25.4" height="16" rx="4" fill="#1a7f37"/>
+  <text x="438" y="252" text-anchor="end" class="val" fill="#1a7f37">9.96 ms (100.3 FPS)</text>
+  <text x="40" y="296" class="lbl" fill="#1f2328">Preview 820×616 + JPEG Q=82</text>
+  <text x="438" y="296" text-anchor="end" class="note" fill="#0969da">2.2× faster · 2× decimated vs 2×2 bin</text>
+  <rect x="40" y="304" width="242" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="40" y="304" width="82.2" height="16" rx="4" fill="#8c959f"/>
+  <text x="438" y="316" text-anchor="end" class="val" fill="#656d76">32.26 ms (31.0 FPS)</text>
+  <rect x="40" y="326" width="242" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="40" y="326" width="37.4" height="16" rx="4" fill="#1a7f37"/>
+  <text x="438" y="338" text-anchor="end" class="val" fill="#1a7f37">14.68 ms (68.1 FPS)</text>
+  <rect x="466" y="72" width="430" height="314" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="482" y="98" class="sec" fill="#1f2328">Cortex-A72 CPU Load (% of 1 Core)</text>
+  <text x="482" y="124" class="lbl" fill="#1f2328">ISP Stage Only (Zero-Copy)</text>
+  <text x="482" y="186" class="note" fill="#656d76">8.8× lower A72 CPU (2.9% in Debian run)</text>
+  <rect x="482" y="132" width="320" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="482" y="132" width="316.5" height="16" rx="4" fill="#8c959f"/>
+  <text x="810" y="144" class="val" fill="#656d76"> 98.9%</text>
+  <rect x="482" y="154" width="320" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="482" y="154" width="35.8" height="16" rx="4" fill="#1a7f37"/>
+  <text x="810" y="166" class="val" fill="#1a7f37"> 11.2%</text>
+  <text x="482" y="210" class="lbl" fill="#1f2328">Full-Res 1640×1232 → BGR8</text>
+  <text x="482" y="272" class="note" fill="#656d76">A72 only runs YUYV→BGR8 NEON conversion</text>
+  <rect x="482" y="218" width="320" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="482" y="218" width="316.5" height="16" rx="4" fill="#8c959f"/>
+  <text x="810" y="230" class="val" fill="#656d76"> 98.9%</text>
+  <rect x="482" y="240" width="320" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="482" y="240" width="192.6" height="16" rx="4" fill="#1a7f37"/>
+  <text x="810" y="252" class="val" fill="#1a7f37"> 60.2%</text>
+  <text x="482" y="296" class="lbl" fill="#1f2328">Preview 820×616 + JPEG Q=82</text>
+  <text x="482" y="358" class="note" fill="#656d76">A72 runs NEON color convert + JPEG encode</text>
+  <rect x="482" y="304" width="320" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="482" y="304" width="317.1" height="16" rx="4" fill="#8c959f"/>
+  <text x="810" y="316" class="val" fill="#656d76"> 99.1%</text>
+  <rect x="482" y="326" width="320" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="482" y="326" width="233.0" height="16" rx="4" fill="#1a7f37"/>
+  <text x="810" y="338" class="val" fill="#1a7f37"> 72.8%</text>
+  <text x="24" y="405" class="note" fill="#656d76">tools/vpac_isp/benchmark_isp.py (1T SW baseline; GLBCE off by default, +15 µs when on; rows 1–2 share 86.91 ms SW).</text>
+</svg>
