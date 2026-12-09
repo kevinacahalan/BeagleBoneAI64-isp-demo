@@ -4,9 +4,9 @@ Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on
 
 **[Get it running](#quick-start)** · **[Benchmarks](#live-silicon-performance)** · **[Option 1 vs. Option 2](#driver-architecture-option-1-vs-option-2)** · **[Use as a reference](#reference--repository-map)**
 
-![Live BeagleBone AI-64 dual-camera web viewer showing Sony IMX219 (CSI0) and ST VD66GY (CSI1) running through VPAC0 VISS0 + MSC0 + H3A](docs/assets/web-viewer.png)
+![Sony IMX219 identical live frame comparison: Hardware ISP OFF (raw Bayer demosaic only) vs. TI VPAC0/VISS0 Hardware ISP ON (all 8 stages in 3.25 ms silicon)](docs/assets/imx219-isp-comparison.png)
 
-*Live web viewer on BeagleBone AI-64 (Yocto 6.18): CSI0 IMX219 and CSI1 VD66GY streaming simultaneously through VPAC0 VISS0 + MSC0 + H3A. IMX219 auto-exposure lowers frame rate in dim scenes (15.5 fps above vs. 30 fps in daylight), and the overlay reports wall-clock dual-camera V4L2 M2M wait time rather than raw 3.24 ms VISS0 silicon time.*
+*Identical live Sony IMX219 (`1640×1232` 10-bit `RG10`) frame captured on BeagleBone AI-64 (Yocto 6.18): raw linear Bayer demosaic (left) vs. TI VPAC0/VISS0 running all 8 hardware ISP stages in **3.25 ms** silicon time (right — OTF DPC, 2D LSC, Black Level + WB2, NSF4V denoise, GLBCE local WDR, 6×6 FlexCFA, 3×3 D65 CCM + sRGB gamma LUT, and 5×5 EE).*
 
 ---
 
