@@ -33,16 +33,31 @@ class IspSettings:
     lsc_calibrated: bool = False
 
 
+def wb_highlight_global_gain(r_gain: float, b_gain: float) -> float:
+    """Normalize WB gains so min(R, G, B) >= 1.0, preventing colored highlight clipping.
+
+    When a channel gain is < 1.0 (e.g. VD66GY red gain ~0.79 under indoor light),
+    sensor-clipped white pixels cap that channel below 1.0 while green reaches 1.0,
+    producing a green/cyan cast in bright whites. Scaling all three channels by
+    1 / min(r, 1, b) ensures clipped whites reach neutral (255, 255, 255).
+    """
+    min_g = min(float(r_gain), 1.0, float(b_gain))
+    return min(1.8, 1.0 / max(min_g, 0.5))
+
+
 def compute_h3a_stats(
     h3a: dict,
     black_level: int,
     in_bits: int,
     metering: str = "average",
-) -> Tuple[float, float, float, float, float]:
-    """Compute normalized (r_mean, g_mean, b_mean, p99_luma, clip_pct) from VISS0 H3A 8x6 paxels.
+) -> Tuple[float, float, float, float, float, float]:
+    """Compute (ae_luma, awb_r, awb_g, awb_b, p99_luma, clip_pct) from VISS0 H3A 8x6 paxels.
 
     Runs in <0.05 ms (0% A72 pixel touch!) using the 48 hardware-accumulated paxels.
-    Note: RAWFE PWL3 WB1 scales 8-bit inputs by 4x before H3A, so H3A values are always 10-bit.
+    AE luma averages all paxels (optionally center-weighted), while AWB averages only
+    unsaturated, non-dark, non-emitter paxels so clipped highlights or bright colored
+    LEDs do not pull white balance off neutral.
+    Note: RAWFE H3A always operates on 10-bit [0..1023] samples.
     """
     paxels = h3a.get("paxels") or []
     cols = int(h3a.get("cols", 8))
@@ -56,6 +71,11 @@ def compute_h3a_stats(
     r_acc = 0.0
     g_acc = 0.0
     b_acc = 0.0
+    awb_w = 0.0
+    awb_r_acc = 0.0
+    awb_g_acc = 0.0
+    awb_b_acc = 0.0
+    awb_cnt = 0
     g_vals = []
     unsat_sum = 0.0
     blk_sum = 0.0
@@ -73,17 +93,43 @@ def compute_h3a_stats(
         unsat_sum += float(unsat)
         blk_sum += float(blk_per_win)
 
-    if w_sum <= 0.0:
-        return 0.2, 0.2, 0.2, 0.2, 0.0
+        # Clean AWB paxel filter: exclude clipped, very dark, or pure-color LED paxels
+        rl = max(float(rv) - eff_bl, 0.0) / denom
+        gl = max(float(gv) - eff_bl, 0.0) / denom
+        bl = max(float(bv) - eff_bl, 0.0) / denom
+        if (
+            unsat >= blk_per_win
+            and gl >= 0.03
+            and rl < 0.85
+            and gl < 0.85
+            and bl < 0.85
+            and bl <= 1.8 * gl
+            and rl <= 2.2 * gl
+        ):
+            awb_r_acc += rl
+            awb_g_acc += gl
+            awb_b_acc += bl
+            awb_w += 1.0
+            awb_cnt += 1
 
-    r_mean = max((r_acc / w_sum) - eff_bl, 0.5) / denom
-    g_mean = max((g_acc / w_sum) - eff_bl, 0.5) / denom
-    b_mean = max((b_acc / w_sum) - eff_bl, 0.5) / denom
+    if w_sum <= 0.0:
+        return 0.2, 0.2, 0.2, 0.2, 0.2, 0.0
+
+    r_all = max((r_acc / w_sum) - eff_bl, 0.5) / denom
+    g_all = max((g_acc / w_sum) - eff_bl, 0.5) / denom
+    b_all = max((b_acc / w_sum) - eff_bl, 0.5) / denom
+    if awb_cnt >= 4 and awb_w > 0.0:
+        awb_r = max(awb_r_acc / awb_w, 1e-4)
+        awb_g = max(awb_g_acc / awb_w, 1e-4)
+        awb_b = max(awb_b_acc / awb_w, 1e-4)
+    else:
+        awb_r, awb_g, awb_b = r_all, g_all, b_all
+
     g_vals.sort()
     p99_raw = float(g_vals[-1]) if g_vals else 0.0
     p99 = max(p99_raw - eff_bl, 0.0) / denom
     clip_pct = max(0.0, min(100.0, (1.0 - unsat_sum / max(blk_sum, 1.0)) * 100.0))
-    return r_mean, g_mean, b_mean, p99, clip_pct
+    return g_all, awb_r, awb_g, awb_b, p99, clip_pct
 
 
 @dataclass
@@ -116,10 +162,11 @@ class BayerIsp:
         denom = float(self.max_val - self.black_level)
         lin = np.clip((x - self.black_level) / denom, 0.0, 1.0)
         inv_g = 1.0 / max(gamma, 0.5)
+        g_norm = wb_highlight_global_gain(r_gain, b_gain)
 
-        lut_b = (np.power(np.clip(lin * b_gain, 0.0, 1.0), inv_g) * 255.0 + 0.5).astype(np.uint8)
-        lut_g = (np.power(lin, inv_g) * 255.0 + 0.5).astype(np.uint8)
-        lut_r = (np.power(np.clip(lin * r_gain, 0.0, 1.0), inv_g) * 255.0 + 0.5).astype(np.uint8)
+        lut_b = (np.power(np.clip(lin * (b_gain * g_norm), 0.0, 1.0), inv_g) * 255.0 + 0.5).astype(np.uint8)
+        lut_g = (np.power(np.clip(lin * g_norm, 0.0, 1.0), inv_g) * 255.0 + 0.5).astype(np.uint8)
+        lut_r = (np.power(np.clip(lin * (r_gain * g_norm), 0.0, 1.0), inv_g) * 255.0 + 0.5).astype(np.uint8)
         return lut_b, lut_g, lut_r
 
     def _update_awb(self, r_mean: float, g_mean: float, b_mean: float, settings: IspSettings) -> Tuple[float, float]:
@@ -127,9 +174,9 @@ class BayerIsp:
             return settings.r_gain, settings.b_gain
 
         eps = 1e-3
-        # Gray-world AWB anchored to green, clamped for stability
-        target_r = float(np.clip(g_mean / max(r_mean, eps), 0.55, 2.8))
-        target_b = float(np.clip(g_mean / max(b_mean, eps), 0.55, 3.0))
+        # Gray-world AWB anchored to green, clamped for stability (matches V4L2 4.0x limit)
+        target_r = float(np.clip(g_mean / max(r_mean, eps), 0.55, 3.0))
+        target_b = float(np.clip(g_mean / max(b_mean, eps), 0.55, 4.0))
 
         if not self._awb_initialized:
             self.awb_r = target_r
@@ -166,16 +213,37 @@ class BayerIsp:
                 b = raw[1::2, 0::2]
 
             # Subsample 8x8 for super-fast stats & AWB
-            rs = r[::4, ::4]
-            gs = g[::4, ::4]
-            bs = b[::4, ::4]
+            rs = r[::4, ::4].astype(np.float32)
+            gs = g[::4, ::4].astype(np.float32)
+            bs = b[::4, ::4].astype(np.float32)
             r_mean = max(float(rs.mean()) - self.black_level, 0.5) / denom
             g_mean = max(float(gs.mean()) - self.black_level, 0.5) / denom
             b_mean = max(float(bs.mean()) - self.black_level, 0.5) / denom
             p99 = max(float(np.percentile(gs, 99)) - self.black_level, 0.0) / denom
             clip_pct = float((gs >= self.max_val - 4).mean() * 100.0)
 
-            r_gain, b_gain = self._update_awb(r_mean, g_mean, b_mean, settings)
+            # Filter clipped, dark, and bright-LED pixels out of gray-world AWB
+            lo_thr = self.black_level + 0.03 * denom
+            hi_thr = self.black_level + 0.85 * denom
+            rl_s = np.maximum(rs - self.black_level, 0.0)
+            gl_s = np.maximum(gs - self.black_level, 0.0)
+            bl_s = np.maximum(bs - self.black_level, 0.0)
+            awb_mask = (
+                (gs >= lo_thr)
+                & (rs < hi_thr)
+                & (gs < hi_thr)
+                & (bs < hi_thr)
+                & (bl_s <= 1.8 * gl_s)
+                & (rl_s <= 2.2 * gl_s)
+            )
+            if int(awb_mask.sum()) >= 32:
+                awb_r = max(float(rl_s[awb_mask].mean()), 0.5) / denom
+                awb_g = max(float(gl_s[awb_mask].mean()), 0.5) / denom
+                awb_b = max(float(bl_s[awb_mask].mean()), 0.5) / denom
+            else:
+                awb_r, awb_g, awb_b = r_mean, g_mean, b_mean
+
+            r_gain, b_gain = self._update_awb(awb_r, awb_g, awb_b, settings)
             lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
 
             bgr = np.empty((height // 2, width // 2, 3), dtype=np.uint8)
@@ -196,13 +264,36 @@ class BayerIsp:
                 gs = raw[0::8, 1::8]
                 bs = raw[1::8, 1::8]
 
-            r_mean = max(float(rs.mean()) - self.black_level, 0.5) / denom
-            g_mean = max(float(gs.mean()) - self.black_level, 0.5) / denom
-            b_mean = max(float(bs.mean()) - self.black_level, 0.5) / denom
-            p99 = max(float(np.percentile(gs, 99)) - self.black_level, 0.0) / denom
+            rs_f = rs.astype(np.float32)
+            gs_f = gs.astype(np.float32)
+            bs_f = bs.astype(np.float32)
+            r_mean = max(float(rs_f.mean()) - self.black_level, 0.5) / denom
+            g_mean = max(float(gs_f.mean()) - self.black_level, 0.5) / denom
+            b_mean = max(float(bs_f.mean()) - self.black_level, 0.5) / denom
+            p99 = max(float(np.percentile(gs_f, 99)) - self.black_level, 0.0) / denom
             clip_pct = float((gs >= 252).mean() * 100.0)
 
-            r_gain, b_gain = self._update_awb(r_mean, g_mean, b_mean, settings)
+            lo_thr = self.black_level + 0.03 * denom
+            hi_thr = self.black_level + 0.85 * denom
+            rl_s = np.maximum(rs_f - self.black_level, 0.0)
+            gl_s = np.maximum(gs_f - self.black_level, 0.0)
+            bl_s = np.maximum(bs_f - self.black_level, 0.0)
+            awb_mask = (
+                (gs_f >= lo_thr)
+                & (rs_f < hi_thr)
+                & (gs_f < hi_thr)
+                & (bs_f < hi_thr)
+                & (bl_s <= 1.8 * gl_s)
+                & (rl_s <= 2.2 * gl_s)
+            )
+            if int(awb_mask.sum()) >= 32:
+                awb_r = max(float(rl_s[awb_mask].mean()), 0.5) / denom
+                awb_g = max(float(gl_s[awb_mask].mean()), 0.5) / denom
+                awb_b = max(float(bl_s[awb_mask].mean()), 0.5) / denom
+            else:
+                awb_r, awb_g, awb_b = r_mean, g_mean, b_mean
+
+            r_gain, b_gain = self._update_awb(awb_r, awb_g, awb_b, settings)
             lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
 
             bgr_full = cv2.cvtColor(raw, cv_code)

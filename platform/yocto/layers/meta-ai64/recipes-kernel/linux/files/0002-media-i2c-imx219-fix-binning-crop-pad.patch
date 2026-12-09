@@ -1,0 +1,33 @@
+From: BeagleBoneAI64-isp-demo <dev@beagleboard.org>
+Subject: [PATCH] media: i2c: imx219: fix binning calculation to use PAD_IMAGE crop
+
+TI's internal-pad rework in linux-ti-staging 6.18 stores the sensor pixel
+array crop rectangle on IMX219_PAD_IMAGE (pad 1, e.g. 3280x2464) and keeps
+the unbinned output size on IMX219_PAD_SOURCE (pad 0, e.g. 1640x1232).
+
+imx219_get_binning() still queried v4l2_subdev_state_get_crop(state, 0),
+returning 1640x1232 / 1640x1232 = 1x1 (IMX219_BINNING_NONE). This caused
+1640x1232 mode to output a 1/4-sensor corner crop instead of full-FOV 2x2
+analog binning and halved the rate_factor (capping FPS at 15 instead of 30).
+
+Read the source format from (IMX219_PAD_SOURCE, IMX219_STREAM_IMAGE) and
+the pixel-array crop rectangle from IMX219_PAD_IMAGE, matching
+imx219_set_framefmt().
+
+Upstream-Status: Inappropriate [TI linux-ti-staging 6.18 internal-pad fix]
+---
+--- a/drivers/media/i2c/imx219.c
++++ b/drivers/media/i2c/imx219.c
+@@ -422,8 +422,10 @@
+ 			       u8 *bin_v)
+ {
+ 	const struct v4l2_mbus_framefmt *format =
+-		v4l2_subdev_state_get_format(state, 0);
+-	const struct v4l2_rect *crop = v4l2_subdev_state_get_crop(state, 0);
++		v4l2_subdev_state_get_format(state, IMX219_PAD_SOURCE,
++					     IMX219_STREAM_IMAGE);
++	const struct v4l2_rect *crop =
++		v4l2_subdev_state_get_crop(state, IMX219_PAD_IMAGE);
+ 	u32 hbin = crop->width / format->width;
+ 	u32 vbin = crop->height / format->height;
+ 

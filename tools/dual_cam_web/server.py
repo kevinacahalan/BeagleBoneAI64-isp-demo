@@ -30,7 +30,14 @@ _VPAC_ISP_DIR = Path(__file__).resolve().parent.parent / "vpac_isp"
 if _VPAC_ISP_DIR.is_dir() and str(_VPAC_ISP_DIR) not in sys.path:
     sys.path.insert(0, str(_VPAC_ISP_DIR))
 
-from isp import BayerIsp, FrameStats, Imx219SoftwareAE, IspSettings, compute_h3a_stats
+from isp import (
+    BayerIsp,
+    FrameStats,
+    Imx219SoftwareAE,
+    IspSettings,
+    compute_h3a_stats,
+    wb_highlight_global_gain,
+)
 from vpac_m2m import (
     VPAC_LSC_TABLE_BYTES,
     VpacMscM2M,
@@ -461,9 +468,11 @@ class CameraWorker:
                     if use_hw and self._vpac is not None:
                         cur_rg = self.isp.awb_r if settings_copy.awb else settings_copy.r_gain
                         cur_bg = self.isp.awb_b if settings_copy.awb else settings_copy.b_gain
+                        cur_gg = wb_highlight_global_gain(cur_rg, cur_bg)
                         self._vpac.set_isp_params(
                             r_gain=cur_rg,
                             b_gain=cur_bg,
+                            global_gain=cur_gg,
                             black_level=settings_copy.black_level,
                             gamma=settings_copy.gamma,
                             contrast=settings_copy.contrast,
@@ -484,15 +493,15 @@ class CameraWorker:
                         if (self.frame_count % 2 == 0) or (self.frame_count < 4):
                             h3a = self._vpac.get_h3a_stats()
                             if h3a is not None:
-                                r_mean, g_mean, b_mean, p99, clip_pct = compute_h3a_stats(
+                                ae_luma, awb_r, awb_g, awb_b, p99, clip_pct = compute_h3a_stats(
                                     h3a,
                                     settings_copy.black_level,
                                     self.bit_depth,
                                     settings_copy.ae_metering,
                                 )
-                                r_gain, b_gain = self.isp._update_awb(r_mean, g_mean, b_mean, settings_copy)
+                                r_gain, b_gain = self.isp._update_awb(awb_r, awb_g, awb_b, settings_copy)
                                 cached_stats = FrameStats(
-                                    mean_luma=round(g_mean, 4),
+                                    mean_luma=round(ae_luma, 4),
                                     p99_luma=round(p99, 4),
                                     clip_pct=round(clip_pct, 2),
                                     r_gain=round(r_gain, 3),

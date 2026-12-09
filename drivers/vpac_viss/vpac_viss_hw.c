@@ -212,25 +212,26 @@ static void program_fcc_gamma_luts(viss_iomem_t fcc, viss_u16 gamma_centi,
 
 /* ---------------- RAWFE OTF DPC & 2D LSC ---------------- */
 
-static void program_rawfe_dpc(viss_iomem_t rawfe, viss_u8 strength)
+static void program_rawfe_dpc(viss_iomem_t rawfe, viss_u8 strength, viss_u8 in_bits)
 {
 	if (strength == 0U) {
 		viss_wr32(rawfe, 0x158U, 0U);
 		return;
 	}
 	/* Higher strength = lower threshold (more aggressive hot-pixel rejection).
-	 * Note: 8-bit inputs are pre-scaled 4x in PWL3 WB1 -> 10-bit before OTFDPC.
+	 * PWL3 WB1 pre-scales 8-bit by 4x (-> 10-bit) and 10-bit by 2x (-> 11-bit).
 	 */
 	if (strength > 100U)
 		strength = 100U;
 	{
-		viss_u32 base = 72U - ((viss_u32)strength * 56U) / 100U; /* 71 -> 16 */
+		viss_u32 scale = (in_bits > 8U) ? 2U : 1U;
+		viss_u32 base = (72U - ((viss_u32)strength * 56U) / 100U) * scale;
 		viss_u32 slp  = 24U - ((viss_u32)strength * 8U) / 100U;  /* 24 -> 16 in S12Q8 */
 		static const viss_u16 step_off[8] = { 0, 40, 80, 160, 320, 640, 1280, 2560 };
 		viss_u32 k;
 
 		for (k = 0U; k < 8U; k++) {
-			viss_u32 thr = base + step_off[k];
+			viss_u32 thr = base + (viss_u32)step_off[k] * scale;
 			if (thr > 65535U) thr = 65535U;
 			viss_wr32(rawfe, 0x15CU + k * 4U, (slp << 16) | thr);
 		}
@@ -311,7 +312,7 @@ static void program_rawfe_lsc(viss_iomem_t viss, const struct vpac_viss_params *
 			viss_u32 vr, vg, vb, c0, c1, c2, c3;
 
 			if (r2_q8 > 320U) r2_q8 = 320U;
-			if (p->in_bits > 8U) {
+			if (p->in_bayer == VPAC_BAYER_RGGB) {
 				/* IMX219 lens: slightly stronger R/B corner falloff than G */
 				vr = (r2_q8 * strength * 136U) / (256U * 100U);
 				vg = (r2_q8 * strength * 108U) / (256U * 100U);
@@ -385,8 +386,8 @@ static void program_rawfe_h3a(viss_iomem_t viss, const struct vpac_viss_params *
 	calc_h3a_geom(p->width, p->height, &ww, &wh, &sh, &sv, &blks);
 	blk_sv = (p->height > 6U) ? ((p->height - 4U) & ~1U) : 0U;
 
-	/* Tap LSC output (pre-WB2, linear 10-bit for both 10b IMX219 and 4x-scaled 8b VD66GY) */
-	viss_wr32(rawfe, 0x190U, (0U << 2) | 3U); /* H3AMUX: SHIFT=0, SEL=3 (LSC out) */
+	/* Tap LSC output (pre-WB2): 8-bit is 4x->10b (SHIFT=0), 10-bit is 2x->11b (SHIFT=1 -> 10b) */
+	viss_wr32(rawfe, 0x190U, (((p->in_bits > 8U) ? 1U : 0U) << 2) | 3U); /* H3AMUX: SEL=3 (LSC out) */
 	viss_wr32(rawfe, 0x194U, 0U);             /* H3ALUT: bypass */
 
 	/* Disable H3A while updating geometry */
@@ -742,11 +743,13 @@ static void program_cfa_bayer(viss_iomem_t cfa, viss_u8 bayer)
 static viss_u32 calc_wb2_gain(viss_u32 ch_milli, viss_u32 global_milli,
 			      viss_u8 in_bits, viss_u16 black_level)
 {
-	/* 8-bit inputs are pre-scaled 4x in PWL3 WB1 (0..255 -> 0..1020) so WB2
-	 * U13Q9 gain (~2055 at 1.0x) keeps full ~4.0x AWB headroom before 8191!
+	/* PWL3 WB1 pre-scales 8-bit by 4x (0..1020) and 10-bit by 2x (0..2046)
+	 * so WB2 U13Q9 gain keeps ~7.5x AWB+global_gain headroom for 10-bit
+	 * sensors (needed when VD66GY indoor B-gain > 3.5x with min-gain=1.0).
 	 */
-	viss_u32 max_in = (in_bits <= 8U) ? 1020U : ((1U << in_bits) - 1U);
-	viss_u32 eff_bl = (in_bits <= 8U) ? ((viss_u32)black_level * 4U) : (viss_u32)black_level;
+	viss_u32 scale  = (in_bits <= 8U) ? 4U : 2U;
+	viss_u32 max_in = ((1U << in_bits) - 1U) * scale;
+	viss_u32 eff_bl = (viss_u32)black_level * scale;
 	viss_u32 denom = (max_in > eff_bl) ? (max_in - eff_bl) : max_in;
 	viss_u64 g = (viss_u64)512U * 4095U;
 
@@ -771,7 +774,8 @@ void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 {
 	viss_iomem_t rawfe = viss + VISS_RAWFE_OFF;
 	viss_iomem_t fcc = viss + VISS_FCC_OFF;
-	viss_u16 eff_bl = (p->in_bits <= 8U) ? (viss_u16)(p->black_level * 4U) : p->black_level;
+	viss_u16 eff_bl = (p->in_bits <= 8U) ? (viss_u16)(p->black_level * 4U) :
+					       (viss_u16)(p->black_level * 2U);
 	viss_u32 neg_bl = (viss_u32)((viss_u16)(-(viss_s16)eff_bl));
 	viss_u32 gr, gg, gb, gph[4];
 	viss_u32 sat = p->saturation_pct;
@@ -829,12 +833,15 @@ void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 	viss_wr32(fcc, 0x30U, ((viss_u32)ccm[2][2]) & 0xfffU);
 	viss_wr32(fcc, 0x34U, 0U);
 
-	/* BT.601 full-range RGB -> YCbCr with live chroma saturation scaling */
-	cb_r = scale_sat(-43, sat);  cb_g = scale_sat(-85, sat);  cb_b = scale_sat(128, sat);
-	cr_r = scale_sat(128, sat);  cr_g = scale_sat(-107, sat); cr_b = scale_sat(-21, sat);
+	/* BT.601 studio/limited-range RGB -> YCbCr (Y: 16..235, Cb/Cr: 16..240)
+	 * Matches standard V4L2 YUYV/NV16/NV12 and OpenCV COLOR_YUV2BGR_* decoders
+	 * without crushing shadows (<16) or blowing out highlights (>235).
+	 */
+	cb_r = scale_sat(-38, sat);  cb_g = scale_sat(-74, sat);  cb_b = scale_sat(112, sat);
+	cr_r = scale_sat(112, sat);  cr_g = scale_sat(-94, sat);  cr_b = scale_sat(-18, sat);
 
-	viss_wr32(fcc, 0x38U, (150U << 16) | 77U);
-	viss_wr32(fcc, 0x3CU, 29U);
+	viss_wr32(fcc, 0x38U, (129U << 16) | 66U);
+	viss_wr32(fcc, 0x3CU, (64U << 16) | 25U); /* OFF_Y=64 (10-bit) -> 16 (8-bit) */
 	viss_wr32(fcc, 0x40U, ((((viss_u32)cb_g) & 0xfffU) << 16) | (((viss_u32)cb_r) & 0xfffU));
 	viss_wr32(fcc, 0x44U, (512U << 16) | (((viss_u32)cb_b) & 0xfffU));
 	viss_wr32(fcc, 0x48U, ((((viss_u32)cr_g) & 0xfffU) << 16) | (((viss_u32)cr_r) & 0xfffU));
@@ -862,7 +869,7 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_u32 w = p->width;
 	viss_u32 h = p->height;
 	viss_u32 in_bpp = (p->in_bits > 8U) ? 2U : 1U;
-	viss_u32 pwl3_wb = (p->in_bits <= 8U) ? 2048U : 512U; /* 4.0x for 8-bit -> 10-bit */
+	viss_u32 pwl3_wb = (p->in_bits <= 8U) ? 2048U : 1024U; /* 4.0x for 8b->10b, 2.0x for 10b->11b */
 	viss_u32 is_nv16 = (p->out_fmt == VPAC_OUT_FMT_NV16) ? 1U : 0U;
 	viss_u32 sl2_in_stride = align64(w * in_bpp);
 	viss_u32 sl2_out0_stride = align64(is_nv16 ? w : (w * 2U));
@@ -909,7 +916,7 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(rawfe, 0x150U, 0xFFFF0000U);
 	viss_wr32(rawfe, 0x154U, 0U);
 
-	program_rawfe_dpc(rawfe, p->dpc_strength);
+	program_rawfe_dpc(rawfe, p->dpc_strength, p->in_bits);
 	program_rawfe_lsc(viss, p, lsc_tbl);
 
 	/* VISS_NSF4V & VISS_GLBCE */
@@ -1044,7 +1051,7 @@ void vpac_viss_hw_apply_frame(viss_iomem_t viss, viss_iomem_t hts,
 
 	/* Differentially update heavier LUT/filter blocks only when sliders move */
 	if (cache->dpc_strength != p->dpc_strength) {
-		program_rawfe_dpc(viss + VISS_RAWFE_OFF, p->dpc_strength);
+		program_rawfe_dpc(viss + VISS_RAWFE_OFF, p->dpc_strength, p->in_bits);
 		cache->dpc_strength = p->dpc_strength;
 	}
 	if (cache->lsc_strength != p->lsc_strength ||

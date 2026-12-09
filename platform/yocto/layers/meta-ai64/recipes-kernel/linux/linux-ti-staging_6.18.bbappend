@@ -3,6 +3,7 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 SRC_URI += " \
     file://0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch \
+    file://0002-media-i2c-imx219-fix-binning-crop-pad.patch \
     file://cameras.cfg \
 "
 KERNEL_CONFIG_FRAGMENTS:append = " ${UNPACKDIR}/cameras.cfg"
