@@ -1,6 +1,6 @@
-# BeagleBone AI-64 Hardware ISP & Dual CSI Cameras
+# BeagleBone AI-64 Hardware ISP Demo (TI VPAC0)
 
-Run live 10-bit MIPI CSI-2 cameras in your browser on the **BeagleBone AI-64 (TDA4VM / J721E)** using TI's **VPAC0/VISS0 + H3A + MSC0** hardware ISP — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two V4L2 M2M driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72) across both BeagleBoard Debian 6.18 and Yocto Poky 6.18.
+Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on the **BeagleBone AI-64 (TDA4VM / J721E)** through standard Linux V4L2 M2M (`/dev/videoN`) — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72) across BeagleBoard Debian 6.18 and Yocto Poky 6.18. Dual MIPI CSI-2 camera overlays (Sony IMX219 & ST VD66GY) and a browser tuning UI are included as a working end-to-end demo; the V4L2 M2M ISP itself is sensor-agnostic and accepts any raw Bayer (`RG10`/`BA10`/`GRBG`) stream or buffer.
 
 **[Get it running](#quick-start)** · **[Benchmarks](#live-silicon-performance)** · **[Option 1 vs. Option 2](#driver-architecture-option-1-vs-option-2)** · **[Use as a reference](#reference--repository-map)**
 
@@ -13,10 +13,10 @@ Run live 10-bit MIPI CSI-2 cameras in your browser on the **BeagleBone AI-64 (TD
 ## What You Need
 
 - **Board:** BeagleBone AI-64 (TDA4VM / J721E GP) + microSD card + Ethernet/SSH
-- **Cameras (1 or 2):**
+- **Cameras *(demo sensors — V4L2 M2M ISP is sensor-agnostic)*:**
   - **CSI0:** Sony **IMX219** (Raspberry Pi Camera v2, 10-bit `1640×1232` `RG10`)
   - **CSI1 *(optional)*:** ST **VD66GY** color global shutter (STEVAL-66GYMAI1 on PCB4188D, 10-bit `1120×1360` `BA10`)
-  - *Single-camera support:* Running only an IMX219 on CSI0 works out of the box — `setup-cameras.sh` enables both overlays harmlessly and the web viewer serves whichever sensor(s) probe.
+  - *Single-camera or bring-your-own sensor:* Running only an IMX219 on CSI0 works out of the box (`setup-cameras.sh` enables both overlays harmlessly and the viewer serves whichever sensor probes). You can also feed any other raw Bayer CSI sensor or offline `.raw` buffer directly into `/dev/videoN` via V4L2 M2M (`tools/vpac_isp/vpac_m2m.py`).
 - **Host PC tools:** `gcc-arm-none-eabi` (or Zephyr SDK) to compile the ~32 KB R5F firmware ELF on Debian, or `podman`/`docker` for Yocto.
 - **Board prerequisites (Debian):** Official BeagleBoard Debian 13.7 ships matching kernel headers (`/lib/modules/$(uname -r)/build`), `gcc`, `cpp`, `make`, and `curl`. Internet access is needed on first install so `setup-cameras.sh` can fetch mainline `vd56g3.c`.
 
@@ -41,14 +41,14 @@ Flash [BeagleBone AI-64 Debian 13.7 IoT, v6.18 k3](https://www.beagleboard.org/d
 
 ```bash
 # 1. On your host PC (requires gcc-arm-none-eabi): clone and build the R5F firmware
-git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-camera-demo.git
-cd BeagleBoneAI64-isp-camera-demo
+git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-demo.git
+cd BeagleBoneAI64-isp-demo
 make -C firmware/vpac_viss_r5f
 scp firmware/vpac_viss_r5f/j7-main-r5f0_0-fw USER@BOARD:/tmp/
 
 # 2. On the BeagleBone AI-64: clone, install runtime/build deps, and run persistent installer
-git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-camera-demo.git
-cd BeagleBoneAI64-isp-camera-demo
+git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-demo.git
+cd BeagleBoneAI64-isp-demo
 sudo apt-get update && sudo apt-get install -y \
   python3-numpy python3-opencv v4l-utils device-tree-compiler build-essential curl
 sudo ./platform/beagle-linux/scripts/install-beagle.sh --fw /tmp/j7-main-r5f0_0-fw
@@ -66,8 +66,8 @@ ai64-dual-cam-web
 
 ```bash
 # 1. On your host PC (first build ~3 h / ~150 GB; pass DL_DIR & SSTATE_DIR to reuse cache)
-git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-camera-demo.git
-cd BeagleBoneAI64-isp-camera-demo
+git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-demo.git
+cd BeagleBoneAI64-isp-demo
 wget -O kas-container https://raw.githubusercontent.com/siemens/kas/5.5/kas-container
 chmod +x kas-container
 KAS_BUILD_DIR=platform/yocto/build ./kas-container build platform/yocto/kas/ai64-poky.yml

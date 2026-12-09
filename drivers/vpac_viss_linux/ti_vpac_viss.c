@@ -1142,5 +1142,5 @@ static void __exit ti_vpac_viss_exit(void)
 module_init(ti_vpac_viss_init);
 module_exit(ti_vpac_viss_exit);
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("BeagleBoneAI64-isp-camera-demo");
+MODULE_AUTHOR("BeagleBoneAI64-isp-demo");
 MODULE_DESCRIPTION("Pure Linux A72 V4L2 M2M ISP driver for TI J721E VPAC0/VISS0");

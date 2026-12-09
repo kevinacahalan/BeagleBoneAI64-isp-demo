@@ -66,8 +66,8 @@ scp firmware/vpac_viss_r5f/j7-main-r5f0_0-fw USER@BOARD:/tmp/
 Clone this repository on the BeagleBone AI-64 and run `install-beagle.sh`:
 
 ```bash
-git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-camera-demo.git
-cd BeagleBoneAI64-isp-camera-demo
+git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-demo.git
+cd BeagleBoneAI64-isp-demo
 sudo apt-get update && sudo apt-get install -y \
   python3-numpy python3-opencv v4l-utils device-tree-compiler build-essential curl
 sudo ./platform/beagle-linux/scripts/install-beagle.sh --fw /tmp/j7-main-r5f0_0-fw

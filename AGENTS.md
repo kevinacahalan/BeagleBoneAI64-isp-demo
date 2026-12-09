@@ -1,4 +1,4 @@
-# AGENTS.md — Hardware & Engineering Reference for `BeagleBoneAI64-isp-camera-demo`
+# AGENTS.md — Hardware & Engineering Reference for `BeagleBoneAI64-isp-demo`
 
 This file gives AI coding agents and driver engineers the verified J721E (TDA4VM) addresses, resource ownership, silicon quirks, failure signatures, and per-component build/verify commands in one place.
 

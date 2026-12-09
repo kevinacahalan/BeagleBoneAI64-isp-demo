@@ -1271,5 +1271,5 @@ static void __exit ti_vpac_viss_r5f_exit(void)
 module_init(ti_vpac_viss_r5f_init);
 module_exit(ti_vpac_viss_r5f_exit);
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("BeagleBoneAI64-isp-camera-demo");
+MODULE_AUTHOR("BeagleBoneAI64-isp-demo");
 MODULE_DESCRIPTION("Linux V4L2 M2M frontend for bare-metal mcu2_0 R5F VPAC0/VISS0 ISP");
