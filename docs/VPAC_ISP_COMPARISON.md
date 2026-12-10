@@ -66,8 +66,8 @@ Both drivers share `drivers/vpac_viss/vpac_viss_hw.{h,c}` verbatim:
 IMX219 CSI0 (/dev/video0, RG10 1640x1232)
    │  Zero-copy V4L2 DMABUF (VIDIOC_EXPBUF -> V4L2_MEMORY_DMABUF)
    ▼
-VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> SL2 28-line circular buffer)
-   │  HTS DMA0 -> HWA0 (20-line preload / 19-line postload for full 15-line VISS pipe)
+VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> SL2 48-line circular buffer)
+   │  HTS DMA0 -> HWA0 (32-line preload / 31-line postload, DEPTH=40 for full VISS pipe)
    ▼
 VISS0 Hardware Pipeline (~3.24 ms @ 1640x1232, 7 default stages; GLBCE +~15 us when enabled):
    1. RAWFE OTFDPC  (0x0F0A0158..0178, tunable hot/dead pixel removal 0..100)
@@ -79,7 +79,7 @@ VISS0 Hardware Pipeline (~3.24 ms @ 1640x1232, 7 default stages; GLBCE +~15 us w
    7. FCP FlexCC    (0x0F090000, 3x3 D65 CCM + dynamic 513-pt Gamma/Contrast LUT + BT.601 RGB2YUV w/ Saturation 0..200%)
    8. FCP EE (YES)  (0x0F0D0000, 12-bit MSB-aligned 5x5 halo-free edge sharpener 0..100)
    9. VISS LSE      (IN_CH_SYNC_MODE=1 Frame Mode, OUT_CH2 YUYV422 MSB-aligned)
-   │  HTS HWA0_PROD2 -> DMA242 (8-line circular SL2 buffer)
+   │  HTS HWA0_PROD2 -> DMA242 (16-line circular SL2 buffer, DEPTH=8)
    ▼
 VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> DDR YUYV 1640x1232)
 ```
@@ -88,7 +88,7 @@ Key J721E hardware quirks discovered and verified on live silicon:
 1. **External UTC (`VPAC_TC1`) PSI-L Activation:** `TISCI_MSG_RM_PSIL_PAIR` is *not* used for External UTC channels (returns `-EINVAL`). Instead, configure `DRU1_CHNRT_CFG(j) = BIT_ULL(19)` (`OWNER = PSI-L`), configure `TX_ECHAN` (`3RDP_PBRR`, `fetch_size=16`, `credit=3`, `burst=128B`), and write `BIT(31)` to `PSILCFG_REG_ENABLE (0x0002)` and `PSILCFG_REG_RT_ENABLE (0x0408)` on PSI-L thread `0x4840 + utc_ch` via `TISCI_MSG_RM_PSIL_WRITE (0x1283)`. Teardown uses `PSILCFG_REG_ENABLE = BIT(30)` (`TEARDOWN`) followed by polling `DRU1_CHRT_CTL(j)` bit 31 clear.
 2. **DRU1 TR Capabilities:** `VPAC0_DRU1` supports **TR Types 8, 9, 10, 11 only** (not Type 15). Type 9 3D TRs (`icnt0=line_bytes, icnt1=cbuf_lines, icnt2=H/cbuf_lines`, `ddim2=0`) provide circular SL2 line-buffer wrapping without power-of-2 address restrictions.
 3. **RAWFE Single-Exposure Path & Clip Defaults:** Single-exposure input on `IN_CH0` traverses `PWL3` (Very Short) when `WDRMRG1/2` are bypassed. All RAWFE `MASK`, `CLIP`, and `WB2_GAIN` registers reset to `0` and must be explicitly programmed.
-4. **LSE Frame Mode + 28-Line SL2 Ring Buffer:** Setting `LSE.CFG_LSE = BIT(5)` (`IN_CH_SYNC_MODE=1`) with **28-line SL2 input circular buffer** (`HTS DMA0 threshold=20, postload=19`) and **8-line output buffer** gives full vertical latency headroom for the combined RAWFE (2L) + NSF4V (7L) + GLBCE (1L) + CFA (3L) + EE (2L) pipeline (~15 lines total), eliminating any `DMA0`/`LSE_IN0` mid-line race.
+4. **LSE Frame Mode + 48-Line SL2 Ring Buffer:** Setting `LSE.CFG_LSE = BIT(5)` (`IN_CH_SYNC_MODE=1`) with a **48-line SL2 input circular buffer** (`HTS DMA0 threshold=32, postload=31, depth=40`) and **16-line output buffers** (`depth=8`, at `0x60000`/`0x70000`) gives full vertical latency headroom for `RAWFE + NSF4V + GLBCE + CFA + EE` plus an 8-line guard band, preventing both `LSE_IN0` underruns under DDR contention and `DMA0`/`HWA0` circular-buffer wrap races.
 5. **GLBCE Frame Sizing & Inter-Frame Filtering:** `VISS_GLBCE` has read-only `AUTOSIZE=0`, so `VISS_GLBCE_FRAME_WIDTH (0xB8)` and `VISS_GLBCE_FRAME_HEIGHT (0xBC)` must be written (reset = `0`), Iridix strength is at `VISS_GLBCE_STRENGTH_IR (0xC0)` (keeping `CONTROL1=6`), `PERCEPT_EN (0xC4) = 3` enables linear↔perceptual mapping, and `VISS_GLBCECONFIG.GLBCE_PCLKFREE` must be pulsed until `FILT_DONE` (`VISS_GLBCE_INT_STAT BIT(3)`) at startup and between M2M frames.
 6. **FCP EE 12-bit Shift Alignment:** `FCP_EE` operates internally on 12-bit MSB-aligned luma (`CLIP U12`), so `EE_CFG_1` must set `SHIFTLEFT_NUM=2 (<<4)` and `SHIFTRIGHT_NUM=2 (>>4)` for 8-bit `yuv8` streams and zero all 2048 words of `EELUT_RAM (0x2000..0x3FFC)` when driving halo-free `YES` sharpening.
 7. **Cortex-R5F ATCM Boot & MPU:** On ARMv7-R reset, `0xA0000000..0xBFFFFFFF` defaults to Execute-Never (XN). `firmware/vpac_viss_r5f/start.S` configures MPU regions in ATCM (`0x00000000`) before jumping to DDR (`0xA2200000`), mapping `0xA2000000` (1 MB SHM + UDMA rings) Normal Non-Cacheable and `0x0F000000`/`0x30000000` Strongly-Ordered.
