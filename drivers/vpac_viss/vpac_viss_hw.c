@@ -19,6 +19,18 @@ static inline viss_u32 align64(viss_u32 v)
 	return (v + 63U) & ~63U;
 }
 
+static inline viss_u32 cbuf_fit_lines(viss_u32 target, viss_u32 sl2_bytes,
+				      viss_u32 stride)
+{
+	viss_u32 fit = stride ? (sl2_bytes / stride) : target;
+
+	if (fit > target)
+		fit = target;
+	if (fit < 4U)
+		fit = 4U;
+	return fit;
+}
+
 /* 513-entry 12-bit sRGB transfer curve (IEC 61966-2-1, output 0..4095) */
 static const viss_u16 vpac_srgb_lut[513] = {
 	   0,  103,  203,  282,  347,  403,  452,  497,  538,  577,  613,  647,
@@ -874,6 +886,9 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_u32 sl2_in_stride = align64(w * in_bpp);
 	viss_u32 sl2_out0_stride = align64(is_nv16 ? w : (w * 2U));
 	viss_u32 sl2_out1_stride = align64(w);
+	viss_u32 cbuf_in = cbuf_fit_lines(VPAC_CBUF_IN_LINES, VPAC_SL2_IN_SIZE, sl2_in_stride);
+	viss_u32 cbuf_out0 = cbuf_fit_lines(VPAC_CBUF_OUT_LINES, VPAC_SL2_OUT0_SIZE, sl2_out0_stride);
+	viss_u32 cbuf_out1 = cbuf_fit_lines(VPAC_CBUF_UV_LINES, VPAC_SL2_OUT1_SIZE, sl2_out1_stride);
 	viss_u32 lse_in_pw = (p->in_bits > 8U) ? 2U : 0U;
 	viss_u32 lse_dst2_cfg;
 	viss_u16 gc = p->gamma_centi ? p->gamma_centi : 220U;
@@ -944,7 +959,7 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(lse, 0x10U, (32U << 22) | (0U << 4) | (lse_in_pw << 2) | 3U);
 	viss_wr32(lse, 0x14U, 0U);
 	viss_wr32(lse, 0x18U, (h << 16) | w);
-	viss_wr32(lse, 0x1CU, (VPAC_CBUF_IN_LINES << 16) | sl2_in_stride);
+	viss_wr32(lse, 0x1CU, (cbuf_in << 16) | sl2_in_stride);
 	viss_wr32(lse, 0x20U, (1U << 31) | VPAC_SL2_IN_OFF);
 	viss_wr32(lse, 0x24U, 0U);
 	viss_wr32(lse, 0x28U, 0U);
@@ -959,18 +974,18 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	if (is_nv16) {
 		/* OUT_CH2 = 8-bit Y8 plane (H lines), OUT_CH3 = 8-bit interleaved UV8 plane (H lines) */
 		viss_wr32(lse, 0x70U, (1U << 4));
-		viss_wr32(lse, 0x74U, (VPAC_CBUF_OUT_LINES << 16) | sl2_out0_stride);
+		viss_wr32(lse, 0x74U, (cbuf_out0 << 16) | sl2_out0_stride);
 		viss_wr32(lse, 0x7CU, (1U << 31) | VPAC_SL2_OUT0_OFF);
 
 		viss_wr32(lse, 0x80U, (1U << 4));
-		viss_wr32(lse, 0x84U, (VPAC_CBUF_UV_LINES << 16) | sl2_out1_stride);
+		viss_wr32(lse, 0x84U, (cbuf_out1 << 16) | sl2_out1_stride);
 		viss_wr32(lse, 0x8CU, (1U << 31) | VPAC_SL2_OUT1_OFF);
 	} else {
 		lse_dst2_cfg = (1U << 28) | (1U << 4);
 		if (p->out_fmt == VPAC_OUT_FMT_YUYV)
 			lse_dst2_cfg |= (1U << 29);
 		viss_wr32(lse, 0x70U, lse_dst2_cfg);
-		viss_wr32(lse, 0x74U, (VPAC_CBUF_OUT_LINES << 16) | sl2_out0_stride);
+		viss_wr32(lse, 0x74U, (cbuf_out0 << 16) | sl2_out0_stride);
 		viss_wr32(lse, 0x7CU, (1U << 31) | VPAC_SL2_OUT0_OFF);
 	}
 
@@ -984,8 +999,22 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 
 	viss_wr32(hts, HTS_DMA0_HOP, (h << 1) | 1U);
 	viss_wr32(hts, HTS_DMA0_PROD0, 1U);
-	viss_wr32(hts, HTS_DMA0_PROD0B, (1U << 21) | (20U << 13) | VPAC_CBUF_IN_LINES);
-	viss_wr32(hts, HTS_DMA0_PROD0C, (19U << 8));
+	{
+		viss_u32 in_depth = (cbuf_in >= VPAC_CBUF_IN_DEPTH + 8U) ? VPAC_CBUF_IN_DEPTH :
+				    ((cbuf_in > 4U) ? (cbuf_in - 4U) : (cbuf_in - 1U));
+		viss_u32 in_thresh = VPAC_CBUF_IN_THRESH;
+		viss_u32 in_post;
+
+		if (in_thresh + 4U > in_depth)
+			in_thresh = (in_depth > 4U) ? (in_depth - 4U) : in_depth;
+		if (in_thresh > h)
+			in_thresh = h;
+		in_post = (in_thresh > 0U) ? (in_thresh - 1U) : 0U;
+
+		viss_wr32(hts, HTS_DMA0_PROD0B,
+			  (1U << 21) | (in_thresh << 13) | in_depth);
+		viss_wr32(hts, HTS_DMA0_PROD0C, (in_post << 8));
+	}
 	viss_wr32(hts, HTS_DMA0_SCH, ((viss_u32)utc_in_ch << 13) | 1U);
 
 	viss_wr32(hts, HTS_HWA0_HOP, 0U);
@@ -993,15 +1022,21 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(hts, HTS_HWA0_BW, 0U);
 	viss_wr32(hts, HTS_HWA0_CONS0, 1U);
 	viss_wr32(hts, HTS_HWA0_PROD2, 1U);
-	viss_wr32(hts, HTS_HWA0_PROD2B, (1U << 21) | (1U << 13) | VPAC_CBUF_OUT_LINES);
+	{
+		viss_u32 out0_depth = (cbuf_out0 > VPAC_CBUF_OUT_DEPTH) ? VPAC_CBUF_OUT_DEPTH :
+				      ((cbuf_out0 > 2U) ? (cbuf_out0 - 2U) : 1U);
+		viss_wr32(hts, HTS_HWA0_PROD2B, (1U << 21) | (1U << 13) | out0_depth);
+	}
 	viss_wr32(hts, HTS_HWA0_PROD2C, 0U);
 	viss_wr32(hts, HTS_DMA242_C0, 1U);
 	viss_wr32(hts, HTS_DMA242_SCH, ((viss_u32)utc_out0_ch << 13) | 1U);
 
 	if (is_nv16) {
+		viss_u32 out1_depth = (cbuf_out1 > VPAC_CBUF_UV_DEPTH) ? VPAC_CBUF_UV_DEPTH :
+				      ((cbuf_out1 > 2U) ? (cbuf_out1 - 2U) : 1U);
 		viss_wr32(hts, HTS_HWA0_PROD3, 1U);
 		viss_wr32(hts, HTS_HWA0_PROD3B,
-			  (1U << 21) | (1U << 13) | VPAC_CBUF_UV_LINES);
+			  (1U << 21) | (1U << 13) | out1_depth);
 		viss_wr32(hts, HTS_HWA0_PROD3C, 0U);
 		viss_wr32(hts, HTS_DMA243_C0, 1U);
 		viss_wr32(hts, HTS_DMA243_SCH, ((viss_u32)utc_out1_ch << 13) | 1U);
@@ -1156,24 +1191,30 @@ void vpac_viss_hw_build_trpds(struct vpac_trpd *in_desc,
 	viss_s32 out0_ddr_stride = p->out_stride ? (viss_s32)p->out_stride : (viss_s32)out0_line;
 	viss_s32 sl2_in_stride = (viss_s32)align64(in_line);
 	viss_s32 sl2_out0_stride = (viss_s32)align64(out0_line);
+	viss_u16 cbuf_in = (viss_u16)cbuf_fit_lines(VPAC_CBUF_IN_LINES, VPAC_SL2_IN_SIZE,
+						    (viss_u32)sl2_in_stride);
+	viss_u16 cbuf_out0 = (viss_u16)cbuf_fit_lines(VPAC_CBUF_OUT_LINES, VPAC_SL2_OUT0_SIZE,
+						      (viss_u32)sl2_out0_stride);
 
 	fill_trpd_cbuf(in_desc, cq_in,
 		       src_pa, VPAC0_SL2_PHYS + VPAC_SL2_IN_OFF,
-		       in_line, VPAC_CBUF_IN_LINES, p->height,
+		       in_line, cbuf_in, p->height,
 		       in_ddr_stride, sl2_in_stride, 1);
 
 	fill_trpd_cbuf(out0_desc, cq_out0,
 		       VPAC0_SL2_PHYS + VPAC_SL2_OUT0_OFF, dst_pa,
-		       out0_line, VPAC_CBUF_OUT_LINES, p->height,
+		       out0_line, cbuf_out0, p->height,
 		       out0_ddr_stride, sl2_out0_stride, 0);
 
 	if (is_nv16 && out1_desc) {
 		viss_u64 uv_dst_pa = dst_pa + (viss_u64)out0_ddr_stride * (viss_u64)p->height;
 		viss_s32 sl2_out1_stride = (viss_s32)align64(p->width);
+		viss_u16 cbuf_out1 = (viss_u16)cbuf_fit_lines(VPAC_CBUF_UV_LINES, VPAC_SL2_OUT1_SIZE,
+							      (viss_u32)sl2_out1_stride);
 
 		fill_trpd_cbuf(out1_desc, cq_out1,
 			       VPAC0_SL2_PHYS + VPAC_SL2_OUT1_OFF, uv_dst_pa,
-			       p->width, VPAC_CBUF_UV_LINES, p->height,
+			       p->width, cbuf_out1, p->height,
 			       out0_ddr_stride, sl2_out1_stride, 0);
 	}
 }
