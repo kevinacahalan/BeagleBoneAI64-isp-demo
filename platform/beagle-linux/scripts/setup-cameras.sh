@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Install CSI0 (IMX219) and CSI1 (VD66GY) overlays (plus mainline 6.18 vd56g3.ko
-# if absent from the running kernel) on a BeagleBone AI-64 running Debian 6.18.
+# Install CSI0 (IMX219) and CSI1 (VD66GY) overlays (plus mainline vd56g3.ko
+# if absent from the running kernel) on a BeagleBone AI-64 running Debian 13.8 (v7.3-k3).
 # Preserves any existing fdtoverlays entries already configured in extlinux.conf.
 
 set -euo pipefail

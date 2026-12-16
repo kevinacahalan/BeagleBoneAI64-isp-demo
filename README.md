@@ -1,6 +1,6 @@
 # BeagleBone AI-64 Hardware ISP Demo (TI VPAC0)
 
-Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on the **BeagleBone AI-64 (TDA4VM / J721E)** through standard Linux V4L2 M2M (`/dev/videoN`) — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72) across BeagleBoard Debian 6.18 and Yocto Poky 6.18. Dual MIPI CSI-2 camera overlays (Sony IMX219 & ST VD66GY) and a browser tuning UI are included as a working end-to-end demo; the V4L2 M2M ISP itself is sensor-agnostic and accepts any raw Bayer (`RG10`/`BA10`/`GRBG`) stream or buffer.
+Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on the **BeagleBone AI-64 (TDA4VM / J721E)** through standard Linux V4L2 M2M (`/dev/videoN`) — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72) across BeagleBoard Debian 13.8 (`v7.3-k3`) and Yocto Poky 7.3. Dual MIPI CSI-2 camera overlays (Sony IMX219 & ST VD66GY) and a browser tuning UI are included as a working end-to-end demo; the V4L2 M2M ISP itself is sensor-agnostic and accepts any raw Bayer (`RG10`/`BA10`/`GRBG`) stream or buffer.
 
 **[Get it running](#quick-start)** · **[Benchmarks](#live-silicon-performance)** · **[Option 1 vs. Option 2](#driver-architecture-option-1-vs-option-2)** · **[Use as a reference](#reference--repository-map)**
 
@@ -18,15 +18,15 @@ Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on
   - **CSI1 *(optional)*:** ST **VD66GY** color global shutter (STEVAL-66GYMAI1 on PCB4188D, 10-bit `1120×1360` `BA10`)
   - *Single-camera or bring-your-own sensor:* Running only an IMX219 on CSI0 works out of the box (`setup-cameras.sh` enables both overlays harmlessly and the viewer serves whichever sensor probes). You can also feed any other raw Bayer CSI sensor or offline `.raw` buffer directly into `/dev/videoN` via V4L2 M2M (`tools/vpac_isp/vpac_m2m.py`).
 - **Host PC tools:** `gcc-arm-none-eabi` (or Zephyr SDK) to compile the ~32 KB R5F firmware ELF on Debian, or `podman`/`docker` for Yocto.
-- **Board prerequisites (Debian):** Official BeagleBoard Debian 13.7 ships matching kernel headers (`/lib/modules/$(uname -r)/build`), `gcc`, `cpp`, `make`, and `curl`. Internet access is needed on first install so `setup-cameras.sh` can fetch mainline `vd56g3.c`.
+- **Board prerequisites (Debian):** Official BeagleBoard Debian 13.8 (`v7.3-k3`) ships matching kernel headers (`/lib/modules/$(uname -r)/build`), `gcc`, `cpp`, `make`, and `curl`. Internet access is needed on first install so `setup-cameras.sh` can fetch mainline `vd56g3.c`.
 
 ---
 
 ## Quick Start
 
-Pick your Linux 6.18 OS path:
+Pick your Linux 7.3 OS path:
 
-| | Debian 6.18 | Yocto Poky 6.18 (`platform/yocto/`) |
+| | Debian 13.8 (`v7.3-k3`) | Yocto Poky 7.3 (`platform/yocto/`) |
 | --- | --- | --- |
 | **Best for** | Fast setup, `apt`, on-board driver iteration | Minimal ~95 MiB reproducible `.wic.xz` appliance image |
 | **First-time build** | ~2 min (R5F ELF on PC + `.ko` on board) | **~3 hours, ~150 GB disk** (minutes with shared `DL_DIR`/`SSTATE_DIR`) |
@@ -35,9 +35,9 @@ Pick your Linux 6.18 OS path:
 
 > **Rule of thumb:** Use **Debian + Option 1 (R5F)** to get live hardware ISP running in minutes without touching eMMC. Pick **Yocto** for a single-flash image, and **Option 2 (Pure Linux A72)** only if you must keep `mcu2_0` free for another real-time task.
 
-### Debian 6.18 *(Persistent One-Script Install)*
+### Debian 13.8 (`v7.3-k3`) *(Persistent One-Script Install)*
 
-Flash [BeagleBone AI-64 Debian 13.7 IoT, v6.18 k3](https://www.beagleboard.org/distros/bbai64-debian-13-7-2026-10-09-iot-v6-18-x-k3), then build the R5F firmware on your PC and run `install-beagle.sh` on the board:
+Flash [BeagleBone AI-64 Debian 13.8 IoT, v7.3 k3](https://www.beagleboard.org/distros/bbai64-debian-13-8-2026-11-24-iot-v7-3-x-k3), then build the R5F firmware on your PC and run `install-beagle.sh` on the board:
 
 ```bash
 # 1. On your host PC (requires gcc-arm-none-eabi): clone and build the R5F firmware
@@ -62,7 +62,7 @@ ai64-dual-cam-web
 
 - Pass `--enable-web` to `install-beagle.sh` to auto-start `dual-cam-web.service` on boot. *(Kernel upgrades require re-running `install-beagle.sh` to rebuild `ti_vpac_viss_r5f.ko` and `vd56g3.ko` against the new kernel.)*
 
-### Yocto Poky 6.18 *(Single-Flash Image)*
+### Yocto Poky 7.3 *(Single-Flash Image)*
 
 ```bash
 # 1. On your host PC (first build ~3 h / ~150 GB; pass DL_DIR & SSTATE_DIR to reuse cache)
@@ -166,7 +166,7 @@ Handing this repo to an AI coding agent? Point it at [`AGENTS.md`](AGENTS.md) fi
 | **Option 1 bare-metal R5F firmware & Linux V4L2 M2M frontend** | [`firmware/vpac_viss_r5f/`](firmware/vpac_viss_r5f/), [`drivers/vpac_viss_r5f/`](drivers/vpac_viss_r5f/) |
 | **Option 2 pure Linux A72 driver & `sysfw.itb` patcher** | [`drivers/vpac_viss_linux/`](drivers/vpac_viss_linux/), [`docs/SYSFW.md`](docs/SYSFW.md) |
 | **Dual CSI overlays (IMX219 + VD66GY), pinmux & polarity notes** | [`platform/beagle-linux/`](platform/beagle-linux/), [`docs/CAMERAS.md`](docs/CAMERAS.md) |
-| **Yocto Poky 6.18 image (`kas` + `meta-ai64` camera recipes)** | [`platform/yocto/`](platform/yocto/), [`docs/OS_SETUP.md`](docs/OS_SETUP.md) |
+| **Yocto Poky 7.3 image (`kas` + `meta-ai64` camera recipes)** | [`platform/yocto/`](platform/yocto/), [`docs/OS_SETUP.md`](docs/OS_SETUP.md) |
 | **Python V4L2 M2M client, 3-way benchmark & chart generator** | [`tools/vpac_isp/`](tools/vpac_isp/), [`tools/gen_charts.py`](tools/gen_charts.py) |
 | **Live web viewer, multi-stream CSI2RX capture & LSC calibration** | [`tools/dual_cam_web/`](tools/dual_cam_web/) |
 

@@ -1,9 +1,9 @@
-# Board OS Setup: BeagleBoard Debian 6.18 vs. Yocto Poky 6.18
+# Board OS Setup: BeagleBoard Debian 13.8 (7.3) vs. Yocto Poky 7.3
 
-This repository supports **two Linux 6.18 workflows on the BeagleBone AI-64 (TDA4VM / J721E)**:
+This repository supports **two Linux 7.3 workflows on the BeagleBone AI-64 (TDA4VM / J721E)**:
 
-1. **BeagleBoard Debian 6.18 (`bbai64-debian-13.7-iot-v6.18-k3`)**: flash the official BeagleBoard.org Debian image, build the bare-metal R5F firmware, and run `install-beagle.sh` to persistently install camera overlays, `vd56g3.ko`, `ti_vpac_viss_r5f.ko`, systemd units, and the live web viewer.
-2. **Yocto Poky 6.18 (`platform/yocto/`, `meta-ai64`)**: build a minimal, self-contained Poky Linux image (`ai64-camera-image`, ~95 MiB `.wic.xz`) with `kas-container` that bakes the CSI0/CSI1 overlays, in-tree camera drivers, bare-metal R5F ISP firmware, V4L2 M2M kernel modules, `vpac-viss-r5f.service`, headless OpenCV, and web viewer directly into a flashable SD image.
+1. **BeagleBoard Debian 13.8 (`bbai64-debian-13.8-iot-v7.3-k3`)**: flash the official BeagleBoard.org Debian image, build the bare-metal R5F firmware, and run `install-beagle.sh` to persistently install camera overlays, `vd56g3.ko`, `ti_vpac_viss_r5f.ko`, systemd units, and the live web viewer.
+2. **Yocto Poky 7.3 (`platform/yocto/`, `meta-ai64`)**: build a minimal, self-contained Poky Linux image (`ai64-camera-image`, ~95 MiB `.wic.xz`) with `kas-container` that bakes the CSI0/CSI1 overlays, in-tree camera drivers, bare-metal R5F ISP firmware, V4L2 M2M kernel modules, `vpac-viss-r5f.service`, headless OpenCV, and web viewer directly into a flashable SD image.
 
 Both paths run the **exact same VPAC0/VISS0+MSC0 hardware ISP engine, bare-metal R5F firmware, and camera overlays** on live silicon.
 
@@ -11,10 +11,10 @@ Both paths run the **exact same VPAC0/VISS0+MSC0 hardware ISP engine, bare-metal
 
 ## Side-by-Side Comparison
 
-| | BeagleBoard Debian 6.18 *(Recommended for interactive dev)* | Yocto Poky 6.18 (`meta-ai64`) |
+| | BeagleBoard Debian 13.8 (`v7.3-k3`) *(Recommended for interactive dev)* | Yocto Poky 7.3 (`meta-ai64`) |
 | --- | --- | --- |
 | **Best for** | Fast bring-up, on-board kernel module iteration, `apt` packages, Python/OpenCV debugging | Minimal reproducible embedded image, clean single-flash deployment, CI/appliance builds |
-| **Kernel & U-Boot** | BeagleBoard.org `6.18.x-arm64-k3` | TI `linux-ti-staging` `6.18.x` + TI U-Boot `2026.01` (`TI_PREFERRED_BSP = "ti-6_18"`) |
+| **Kernel & U-Boot** | BeagleBoard.org `7.3.x-arm64-k3` (`7.3.5-arm64-k3-r13`) | TI `linux-ti-staging` `7.3.5` + TI U-Boot `2027.01` (`TI_PREFERRED_BSP = "ti-7_3"`) |
 | **Sensor drivers (`imx219` + `vd56g3`)** | `imx219` in-tree; `setup-cameras.sh` compiles mainline `vd56g3.ko` against `/lib/modules/$(uname -r)/build` | Both `imx219` and `vd56g3` (plus `j721e-csi2rx` & `v4l2-mem2mem`) enabled in kernel via `cameras.cfg` |
 | **R5F stop/restart support** | Works on boot; see Debian remoteproc notes when restarting `mcu2_0` | Includes `0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch` for clean `mcu2_0` stop/restart |
 | **VPAC ISP firmware & modules** | Build R5F ELF on PC (`make -C firmware/vpac_viss_r5f`) and `.ko` on-board (`make -C drivers/vpac_viss_r5f`) | Baked into rootfs (`/lib/firmware/j7-main-r5f0_0-fw`, `ti_vpac_viss_r5f.ko`, `ti_vpac_viss.ko`) |
@@ -25,18 +25,18 @@ Both paths run the **exact same VPAC0/VISS0+MSC0 hardware ISP engine, bare-metal
 
 ---
 
-## BeagleBoard Debian 6.18 Setup
+## BeagleBoard Debian 13.8 (`v7.3-k3`) Setup
 
-### 1. Flash the Official BeagleBoard Debian 6.18 Image
+### 1. Flash the Official BeagleBoard Debian 13.8 (`v7.3-k3`) Image
 
-Download [BeagleBone AI-64 Debian 13.7 IoT, v6.18 k3](https://www.beagleboard.org/distros/bbai64-debian-13-7-2026-10-09-iot-v6-18-x-k3) and flash it to a microSD card using BeagleBoard Imager (or `dd` + `sysconf.txt`).
+Download [BeagleBone AI-64 Debian 13.8 IoT, v7.3 k3](https://www.beagleboard.org/distros/bbai64-debian-13-8-2026-11-24-iot-v7-3-x-k3) and flash it to a microSD card using BeagleBoard Imager (or `dd` + `sysconf.txt`).
 
 <details>
 <summary>Flashing manually with <code>dd</code> and <code>sysconf.txt</code></summary>
 
 1. Verify your card device with `lsblk`, then write the image:
    ```bash
-   xz -dc bbai64-debian-13.7-iot-v6.18-k3-arm64-2026-10-09-10gb.img.xz \
+   xz -dc bbai64-debian-13.8-iot-v7.3-k3-arm64-2026-11-24-10gb.img.xz \
      | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
    ```
 2. Mount partition 1 (`BOOT`, vfat) and append your first-boot settings to `sysconf.txt`:
@@ -75,7 +75,7 @@ sudo reboot
 ```
 
 `install-beagle.sh`:
-- Runs `setup-cameras.sh` (compiles and installs mainline `6.18` `vd56g3.ko` if absent, builds and validates both CSI overlays with `fdtoverlay`, and appends them to `/boot/firmware/extlinux/extlinux.conf` while preserving existing entries).
+- Runs `setup-cameras.sh` (compiles and installs mainline `vd56g3.ko` matching the running kernel if absent, builds and validates both CSI overlays with `fdtoverlay`, and appends them to `/boot/firmware/extlinux/extlinux.conf` while preserving existing entries).
 - Installs `/lib/firmware/j7-main-r5f0_0-fw`, builds and installs `/lib/modules/$(uname -r)/updates/ti_vpac_viss_r5f.ko`, installs `/opt/ai64-cameras/tools/` + `/usr/local/bin/ai64-dual-cam-web`, and enables `vpac-viss-r5f.service` (pass `--enable-web` to also auto-start `dual-cam-web.service`).
 
 ### 4. Verify and Start the Web Viewer
@@ -95,7 +95,7 @@ Then open `http://<board-ip>:8080/` in a browser.
 
 ---
 
-## Yocto Poky 6.18 Setup (`platform/yocto/`)
+## Yocto Poky 7.3 Setup (`platform/yocto/`)
 
 If you prefer a minimal, self-contained embedded Linux image with the camera overlays, kernel drivers, bare-metal R5F firmware, V4L2 M2M modules, and web viewer baked in at build time, use [`platform/yocto/`](../platform/yocto/README.md).
 
@@ -140,7 +140,7 @@ ai64-dual-cam-web
 
 ---
 
-## Live Silicon Verification (Both OS Paths)
+## Live Silicon Verification (Baseline 6.18 Results)
 
 Both OS paths have been flashed and verified end-to-end on the same BeagleBone AI-64 with live Sony IMX219 (`CSI0`) and ST VD66GY (`CSI1`) sensors on stock unmodified `sysfw.itb`:
 

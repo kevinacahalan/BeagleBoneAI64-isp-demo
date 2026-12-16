@@ -1,16 +1,16 @@
 # Yocto Image (`meta-ai64`)
 
-This directory contains a `kas` configuration and the `meta-ai64` layer to build a minimal, self-contained Poky Linux 6.18 image (`ai64-camera-image`) with the BeagleBone AI-64 dual CSI camera and TI VPAC0/VISS0+MSC0 hardware ISP stack pre-installed:
+This directory contains a `kas` configuration and the `meta-ai64` layer to build a minimal, self-contained Poky Linux 7.3 image (`ai64-camera-image`) with the BeagleBone AI-64 dual CSI camera and TI VPAC0/VISS0+MSC0 hardware ISP stack pre-installed:
 
 - **Camera overlays & boot config:** CSI0 Sony IMX219 and CSI1 ST VD66GY overlays (`/boot/firmware/overlays/k3-j721e-beagleboneai64-csi0-imx219.dtbo`, `k3-j721e-beagleboneai64-csi1-vd66gy.dtbo`) enabled in `/boot/firmware/extlinux/extlinux.conf`.
-- **Kernel camera & R5F support:** TI `linux-ti-staging` 6.18 with `cameras.cfg` (`imx219`, `vd56g3`, `j721e-csi2rx`, `cdns-csi2rx`, `cdns-dphy-rx`, `v4l2-mem2mem`, `videobuf2-dma-contig`) plus the split-mode R5F remoteproc stop/restart fix (`0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch`).
+- **Kernel camera & R5F support:** TI `linux-ti-staging` 7.3 (`7.3.5`) with `cameras.cfg` (`imx219`, `vd56g3`, `j721e-csi2rx`, `cdns-csi2rx`, `cdns-dphy-rx`, `v4l2-mem2mem`, `videobuf2-dma-contig`) plus the split-mode R5F remoteproc stop/restart fix (`0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch`).
 - **VPAC0/VISS0+MSC0 Hardware ISP:**
   - Bare-metal Cortex-R5F `mcu2_0` firmware (`/lib/firmware/j7-main-r5f0_0-fw`, compiled via `gcc-arm-none-eabi-native`)
   - Option 1 V4L2 M2M frontend module (`ti_vpac_viss_r5f.ko` + enabled `vpac-viss-r5f.service`) — works on stock unmodified `sysfw.itb`
   - Option 2 pure-Linux A72 V4L2 M2M module (`ti_vpac_viss.ko`) — for use with patched eMMC `sysfw.itb`
 - **Userspace viewer & benchmarks:** `/opt/ai64-cameras/tools/{dual_cam_web,vpac_isp}`, `/usr/bin/ai64-dual-cam-web`, `v4l-utils` (`media-ctl`, `v4l2-ctl`), `python3-numpy`, and `python3-opencv`.
 
-For a side-by-side comparison with the official BeagleBoard Debian 6.18 workflow, see [`docs/OS_SETUP.md`](../../docs/OS_SETUP.md).
+For a side-by-side comparison with the official BeagleBoard Debian 13.8 (`v7.3-k3`) workflow, see [`docs/OS_SETUP.md`](../../docs/OS_SETUP.md).
 
 ## Layout
 
@@ -58,6 +58,6 @@ Then open `http://<board-ip>:8080/` in a browser.
 ## How It Is Built
 
 - **Base layers & machine:** machine (`beaglebone-ai64`), kernel, and layers come from TI's `kas/poky-wrynose-config.yml` (Poky distro). `platform/yocto/layers/meta-ai64/kas/ti-poky-wrynose-config.yml` embeds a copy of that file with its two templates folded in (recording its source commit) so `kas` does not have to clone `oe-layersetup` from `git.ti.com`.
-- **TI Linux 6.18 kernel & U-Boot 2026.01:** `platform/yocto/kas/ai64-poky.yml` sets `TI_PREFERRED_BSP = "ti-6_18"`, building TI's `linux-ti-staging` (`6.18.x`) and U-Boot `2026.01` with mainline `imx219` and `vd56g3` (VD66GY) drivers enabled via `cameras.cfg`.
+- **TI Linux 7.3 kernel & U-Boot 2027.01:** `platform/yocto/kas/ai64-poky.yml` sets `TI_PREFERRED_BSP = "ti-7_3"`, building TI's `linux-ti-staging` (`7.3.5`) and U-Boot `2027.01` with mainline `imx219` and `vd56g3` (VD66GY) drivers enabled via `cameras.cfg`.
 - **No `ti-eth-fw-j721e`:** omits TI's J721E EVM CPSW9G firmware so `mcu2_0` (`/lib/firmware/j7-main-r5f0_0-fw`) stays dedicated to our bare-metal VPAC0/VISS0+MSC0 ISP firmware (the BeagleBone AI-64 Ethernet port uses the MCU-domain CPSW2G driven directly by Linux).
-- **GitHub mirrors:** `platform/yocto/kas/ai64-poky.yml` fetches the kernel, U-Boot, `ti-linux-firmware`, and `core-secdev-k3` from TI's GitHub mirrors (`TexasInstruments/...`) because `git.ti.com` intermittently fails requests.
+- **GitHub mirrors & `git.ti.com`:** `platform/yocto/kas/ai64-poky.yml` fetches U-Boot, `ti-linux-firmware`, and `core-secdev-k3` from TI's GitHub mirrors (`TexasInstruments/...`) because `git.ti.com` intermittently fails requests. `ti-linux-7.3.y` on GitHub currently lags `git.ti.com`, so `linux-ti-staging` fetches from `git.ti.com`. If a `git.ti.com` fetch fails, re-run the build, or seed the `ti-linux-7.3.y` branch directly into `platform/yocto/downloads/git2/git.ti.com.git.ti-linux-kernel.ti-linux-kernel.git`.
