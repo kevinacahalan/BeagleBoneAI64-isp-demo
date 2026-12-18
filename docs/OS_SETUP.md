@@ -140,14 +140,14 @@ ai64-dual-cam-web
 
 ---
 
-## Live Silicon Verification (Baseline 6.18 Results)
+## Live Silicon Verification (Both OS Paths)
 
-Both OS paths have been flashed and verified end-to-end on the same BeagleBone AI-64 with live Sony IMX219 (`CSI0`) and ST VD66GY (`CSI1`) sensors on stock unmodified `sysfw.itb`:
+Both Linux 7.3 OS paths have been flashed and verified end-to-end on the same BeagleBone AI-64 with live Sony IMX219 (`CSI0`) and ST VD66GY (`CSI1`) sensors on stock unmodified `sysfw.itb`:
 
-| Check | BeagleBoard Debian 13.7 (`6.18.55-arm64-k3-r59`) | Yocto Poky 6.0.4 (`6.18.51-ti`, `ai64-camera-image`) |
+| Check | BeagleBoard Debian 13.8 (`7.3.5-arm64-k3-r13`, `PREEMPT_RT`) | Yocto Poky 6.0.5 (`7.3.5-ti`, `ai64-camera-image`) |
 | --- | --- | --- |
-| **Dual CSI overlays + sensors (`imx219` + `vd56g3`)** | **PASS** (`vd56g3.ko` via `setup-cameras.sh`, single-context `j721e-csi2rx`) | **PASS** (in-tree `vd56g3.ko` via `cameras.cfg`, multi-stream `*.ticsi2rx context 0`) |
-| **VPAC0 VISS0+MSC0 R5F boot (`vpac-viss-r5f.service`)** | **PASS** (`6,118,647` dual-cam soak frames, `0` errors) | **PASS** (auto-started on boot, `3,629` VISS0 + `3,478` MSC0 frames, `0` errors) |
-| **Clean `5c00000.r5f` remoteproc `stop` / `start`** | **PASS** | **PASS** (`offline` → `running` via `RP_MBOX_SHUTDOWN` + split-mode R5F patch) |
-| **Live `ai64-dual-cam-web` (VISS0 + MSC0 + H3A + PNG)** | **PASS** (dual 10-bit `RG10` + `BA10`, lossless PNGs) | **PASS** (dual 10-bit `RG10` + `BA10`, valid 4.68 MB CSI0 + 3.53 MB CSI1 PNGs) |
-| **`benchmark_isp.py` (`1640×1232` `RG10`, 7 default stages, GLBCE=0)** | **PASS** (`3.24 ms` VISS0 HW) | **PASS** (`3.24 ms` VISS0 HW, `9.96 ms` / `100.3 FPS` full-res BGR vs. `86.91 ms` 1T SW, `14.68 ms` / `68.1 FPS` JPEG) |
+| **Dual CSI overlays + sensors (`imx219` + `vd56g3`)** | **PASS** (`vd56g3.ko` via `setup-cameras.sh`, multi-stream `*.ticsi2rx context 0`) | **PASS** (in-tree `vd56g3.ko` via `cameras.cfg`, multi-stream `*.ticsi2rx context 0`) |
+| **VPAC0 VISS0+MSC0 R5F boot (`vpac-viss-r5f.service`)** | **PASS** (auto-started on boot, `2,723` VISS0 + `2,422` MSC0 frames, `0` errors) | **PASS** (auto-started on boot, `634` VISS0 + `333` MSC0 frames, `0` errors) |
+| **Clean `5c00000.r5f` remoteproc `stop` / `start`** | — *(stock BeagleBoard R5F driver; starts cleanly on boot)* | **PASS** (`running` → `offline` → `running` + module reload via split-mode R5F patch) |
+| **Live `ai64-dual-cam-web` (VISS0 + MSC0 + H3A + PNG)** | **PASS** (CSI0 `30.1 FPS` + CSI1 `39.3 FPS`, valid 4.15 MB CSI0 + 3.26 MB CSI1 PNGs) | **PASS** (CSI0 `30.0 FPS` + CSI1 `36.9 FPS`, valid 4.14 MB CSI0 + 3.15 MB CSI1 PNGs) |
+| **`benchmark_isp.py` (`1640×1232` `RG10`, 7 default stages, GLBCE=0)** | **PASS** (`3.25 ms` VISS0 HW, `11.68 ms` / `85.6 FPS` full-res BGR vs. `117.86 ms` SW, `13.52 ms` / `73.9 FPS` JPEG) | **PASS** (`3.25 ms` VISS0 HW, `10.12 ms` / `98.8 FPS` full-res BGR vs. `89.81 ms` SW, `12.75 ms` / `78.4 FPS` JPEG) |
