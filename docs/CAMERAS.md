@@ -1,6 +1,6 @@
 # Dual CSI Camera Bring-Up (BeagleBone AI-64)
 
-This document covers dual MIPI CSI-2 camera support on the **BeagleBone AI-64 (TDA4VM / J721E)** running BeagleBoard Debian 13 (Linux `6.18.x-k3`) or Yocto Poky 6.18 (`meta-ai64`).
+This document covers dual MIPI CSI-2 camera support on the **BeagleBone AI-64 (TDA4VM / J721E)** running BeagleBoard Debian 13.8 (Linux `7.3.x-k3`) or Yocto Poky 7.3 (`meta-ai64`).
 
 ## Hardware Configuration
 
@@ -11,11 +11,11 @@ This document covers dual MIPI CSI-2 camera support on the **BeagleBone AI-64 (T
 
 ### Key Hardware & Driver Notes
 
-- **Base DT pinmux:** On BeagleBoard Debian 6.18 (`k3-j721e-beagleboneai64.dtb`), `main_i2c1` and `main_i2c5` are already enabled at 400 kHz with their pinmuxes, and `csi0_gpio_pins_default` / `csi1_gpio_pins_default` are already bound to `&main_gpio0`. Overlays must **not** re-request those pinmux groups (doing so causes `pinctrl-single` `-EINVAL`).
+- **Base DT pinmux:** On BeagleBoard Debian 13.8 (`v7.3-k3`, `k3-j721e-beagleboneai64.dtb`), `main_i2c1` and `main_i2c5` are already enabled at 400 kHz with their pinmuxes, and `csi0_gpio_pins_default` / `csi1_gpio_pins_default` are already bound to `&main_gpio0`. Overlays must **not** re-request those pinmux groups (doing so causes `pinctrl-single` `-EINVAL`).
 - **PCB4188D MIPI polarity swap:** The STEVAL-66GYMAI1 carrier swaps MIPI CSI-2 P/N differential pairs relative to the 22-pin RPi connector pinout. The CSI1 overlay sets `lane-polarities = <1 1 1>;` on the VD66GY sensor endpoint so the transmitter inverts clock and both data lanes via `OIF_CTRL`. Without this property, `STREAMON` succeeds with 0 frames and 0 CSI errors.
 - **Kernel drivers:**
-  - `imx219` (`CONFIG_VIDEO_IMX219=m`) is included in-tree on BeagleBoard Debian 6.18.
-  - `vd56g3` (which serves both `st,vd56g3` and `st,vd66gy`) is not enabled in the stock kernel config. [`platform/beagle-linux/scripts/setup-cameras.sh`](../platform/beagle-linux/scripts/setup-cameras.sh) builds mainline Linux `6.18` `drivers/media/i2c/vd56g3.c` cleanly against `/lib/modules/$(uname -r)/build` and installs it to `/lib/modules/$(uname -r)/updates/vd56g3.ko`.
+  - `imx219` (`CONFIG_VIDEO_IMX219=m`) is included in-tree on BeagleBoard Debian 13.8 (`v7.3-k3`).
+  - `vd56g3` (which serves both `st,vd56g3` and `st,vd66gy`) is not enabled in the stock kernel config. [`platform/beagle-linux/scripts/setup-cameras.sh`](../platform/beagle-linux/scripts/setup-cameras.sh) builds mainline `drivers/media/i2c/vd56g3.c` for the running kernel version cleanly against `/lib/modules/$(uname -r)/build` and installs it to `/lib/modules/$(uname -r)/updates/vd56g3.ko`.
 
 ## Overlays & Installation
 

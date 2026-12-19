@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Persistent Option 1 (Bare-Metal R5F mcu2_0 + V4L2 M2M) installer for
-# BeagleBoard Debian 6.18 on BeagleBone AI-64.
+# BeagleBoard Debian 13.8 (v7.3-k3) on BeagleBone AI-64.
 #
 # Installs:
 #   - Dual CSI overlays (IMX219 + VD66GY) + mainline vd56g3.ko (via setup-cameras.sh)

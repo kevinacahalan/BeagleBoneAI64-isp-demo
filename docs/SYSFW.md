@@ -48,7 +48,7 @@ If you only patch `/boot/firmware/sysfw.itb` on the microSD card while eMMC stil
 
 ## 4. Complete Option 2 Setup (Pure Linux A72 `ti_vpac_viss.ko`)
 
-### On BeagleBoard Debian 6.18
+### On BeagleBoard Debian 13.8 (`v7.3-k3`)
 
 **Prerequisites:** Camera overlays installed (`sudo ./platform/beagle-linux/scripts/setup-cameras.sh`), kernel headers (`/lib/modules/$(uname -r)/build`), `device-tree-compiler`, and `build-essential`. *(Note: re-running `install-beagle.sh` later will re-install Option 1 and re-enable `vpac-viss-r5f.service`.)*
 
@@ -85,7 +85,7 @@ dmesg | grep 'UTC1 ch 48,49'
 # Expected: ... Pure Linux A72 VPAC0/VISS0 V4L2 M2M ISP registered at /dev/videoN (UTC1 ch 48,49)
 ```
 
-### On Yocto Poky 6.18 (`ai64-camera-image`)
+### On Yocto Poky 7.3 (`ai64-camera-image`)
 
 `ti_vpac_viss.ko` is already baked into the Yocto image, but `dtc` is not installed in the minimal rootfs — run `patch_sysfw_rm.py` on your host PC against the board's `sysfw.itb.stock`, then copy it back:
 
