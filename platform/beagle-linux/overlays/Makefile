@@ -5,7 +5,8 @@ DTC = dtc
 
 DTSO = \
 	k3-j721e-beagleboneai64-csi0-imx219.dtso \
-	k3-j721e-beagleboneai64-csi1-vd66gy.dtso
+	k3-j721e-beagleboneai64-csi1-vd66gy.dtso \
+	k3-j721e-beagleboneai64-csi1-imx477.dtso
 DTBO = $(DTSO:.dtso=.dtbo)
 
 all: $(DTBO)

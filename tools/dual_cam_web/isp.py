@@ -441,3 +441,96 @@ class Imx219SoftwareAE:
             self.last_dgain = dgain
             self.cooldown = 3  # wait 3 frames for sensor register shadow latch
         return changed, exp, vblank, again, dgain
+
+
+class Imx477SoftwareAE:
+    """Damped software auto-exposure controller for 4-lane Sony IMX477 (2028x1520).
+
+    At 2028x1520 (pixel_rate=840 MHz, line_length=6000 px => 7.143 us/line):
+      - vblank=813  (2333 lines) = 60.0 FPS
+      - vblank=3147 (4667 lines) = 30.0 FPS
+
+    Partitions total EV (exposure_lines * analog_gain * digital_gain) to hold
+    a >= 30 FPS sensor floor (and 60 FPS in well-lit scenes):
+      1) exposure 4..2310 lines at vblank=813 (60 FPS) and gain=1x
+      2) exposure 2310..4645 lines (60 -> 30 FPS) at gain=1x
+      3) analog gain up to 22.26x (reg=978) while locked at 30 FPS
+      4) digital gain up to 4.0x (reg=1024) while still locked at 30 FPS
+    """
+
+    def __init__(self, target_luma: float = 0.24):
+        self.target_luma = target_luma
+        self.ev: float = 2000.0
+        self.cooldown: int = 0
+        self.last_exposure: int = 1600
+        self.last_vblank: int = 813
+        self.last_again: int = 0
+        self.last_dgain: int = 256
+
+    @staticmethod
+    def gain_to_reg(gain_x: float) -> int:
+        # IMX477 analog gain: gain = 1024 / (1024 - reg), reg in [0, 978]
+        gain_x = max(1.0, min(gain_x, 22.26))
+        return int(round(1024.0 - 1024.0 / gain_x))
+
+    @staticmethod
+    def reg_to_gain(reg: int) -> float:
+        reg = max(0, min(reg, 978))
+        return 1024.0 / (1024.0 - reg)
+
+    def sync_from_manual(self, exposure: int, vblank: int, again: int, dgain: int = 256) -> None:
+        self.last_exposure = exposure
+        self.last_vblank = vblank
+        self.last_again = again
+        self.last_dgain = dgain
+        self.ev = max(10.0, exposure * self.reg_to_gain(again) * (dgain / 256.0))
+
+    def step(self, mean_luma: float, p99_luma: float) -> Tuple[bool, int, int, int, int]:
+        """Return (should_update, exposure, vblank, analogue_gain_reg, digital_gain_reg)."""
+        if self.cooldown > 0:
+            self.cooldown -= 1
+            return False, self.last_exposure, self.last_vblank, self.last_again, self.last_dgain
+
+        eff_luma = max(mean_luma, 0.003)
+        ratio = self.target_luma / eff_luma
+        if p99_luma > 0.95 and ratio > 1.0:
+            ratio = min(ratio, 0.90)
+
+        if 0.92 <= ratio <= 1.08:
+            return False, self.last_exposure, self.last_vblank, self.last_again, self.last_dgain
+
+        step_factor = float(np.clip(ratio ** 0.55, 0.55, 1.85))
+        self.ev = float(np.clip(self.ev * step_factor, 10.0, 4645.0 * 22.26 * 4.0))
+
+        dgain = 256
+        if self.ev <= 2310.0:
+            exp = max(4, int(round(self.ev)))
+            vblank = 813
+            again = 0
+        elif self.ev <= 4645.0:
+            exp = min(4645, int(round(self.ev)))
+            vblank = max(813, exp - 1520 + 22)
+            again = 0
+        elif self.ev <= 4645.0 * 22.26:
+            exp = 4645
+            vblank = 3147
+            again = self.gain_to_reg(self.ev / 4645.0)
+        else:
+            exp = 4645
+            vblank = 3147
+            again = 978
+            dgain = int(np.clip(round(256.0 * (self.ev / (4645.0 * 22.26))), 256, 1024))
+
+        changed = (
+            abs(exp - self.last_exposure) >= 2
+            or abs(vblank - self.last_vblank) >= 16
+            or abs(again - self.last_again) >= 4
+            or abs(dgain - self.last_dgain) >= 8
+        )
+        if changed:
+            self.last_exposure = exp
+            self.last_vblank = vblank
+            self.last_again = again
+            self.last_dgain = dgain
+            self.cooldown = 3
+        return changed, exp, vblank, again, dgain

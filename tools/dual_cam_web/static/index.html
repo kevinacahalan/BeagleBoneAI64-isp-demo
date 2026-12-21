@@ -197,14 +197,14 @@
       </details>
     </section>
 
-    <!-- CSI1: ST VD66GY -->
+    <!-- CSI1: Sony IMX477 (4-lane) or ST VD66GY -->
     <section class="cam-pane cam-csi1" id="pane-csi1" data-cam="csi1">
       <div class="pane-head">
         <div class="pane-title-wrap">
           <span class="status-dot" id="dot-csi1" aria-hidden="true"></span>
           <div>
-            <h2 id="title-csi1">CSI1 — ST VD66GY</h2>
-            <p class="pane-sub" id="sub-csi1">STEVAL-66GYMAI1 on PCB4188D, global shutter</p>
+            <h2 id="title-csi1">CSI1 — Camera 1</h2>
+            <p class="pane-sub" id="sub-csi1">Detecting sensor…</p>
           </div>
         </div>
         <div class="telemetry-strip">
@@ -244,7 +244,7 @@
             </label>
             <label class="toggle">
               <input type="checkbox" id="ae-csi1" checked />
-              <span>Hardware auto exposure</span>
+              <span id="aelabel-csi1">Auto exposure</span>
             </label>
             <label class="toggle" id="wrap-aelock-csi1">
               <input type="checkbox" id="aelock-csi1" />
@@ -266,6 +266,11 @@
           </div>
 
           <div class="sliders-grid">
+            <label class="slider-ctrl" id="wrap-aetarget-csi1" style="display:none">
+              <span class="slider-head"><span>Target brightness</span><output id="val-aetarget-csi1">0.24</output></span>
+              <input type="range" id="aetarget-csi1" min="0.08" max="0.50" step="0.02" value="0.24" />
+            </label>
+
             <label class="slider-ctrl" id="wrap-evbias-csi1">
               <span class="slider-head"><span>Hardware AE bias (EV)</span><output id="val-evbias-csi1">0.0 EV</output></span>
               <input type="range" id="evbias-csi1" min="0" max="16" step="1" value="8" />

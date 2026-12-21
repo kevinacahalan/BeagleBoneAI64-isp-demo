@@ -130,13 +130,17 @@
   bindSlider("csi0", "rgain-csi0", "val-rgain-csi0", "r_gain", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi0", "bgain-csi0", "val-bgain-csi0", "b_gain", (v) => v.toFixed(2), parseFloat);
 
-  // Bind CSI1 (VD66GY)
+  // Track current CSI1 sensor driver so sliders & FPS readouts adapt cleanly
+  let csi1Driver = "vd56g3";
+
+  // Bind CSI1 (IMX477 or VD66GY)
   bindVpacDrawer("csi1");
   bindCheckbox("csi1", "ae-csi1", "ae");
   bindCheckbox("csi1", "aelock-csi1", "ae_lock");
   bindCheckbox("csi1", "awb-csi1", "awb");
   bindCheckbox("csi1", "fliph-csi1", "flip_h");
   bindCheckbox("csi1", "flipv-csi1", "flip_v");
+  bindSlider("csi1", "aetarget-csi1", "val-aetarget-csi1", "ae_target", (v) => v.toFixed(2), parseFloat);
   bindSlider(
     "csi1",
     "evbias-csi1",
@@ -157,7 +161,9 @@
     "val-vblank-csi1",
     "vblank",
     (v) => {
-      const nomFps = 160800000 / (1236 * (1360 + v));
+      const nomFps = csi1Driver === "imx477"
+        ? 840000000 / (6000 * (1520 + v))
+        : 160800000 / (1236 * (1360 + v));
       return `${v} (~${nomFps.toFixed(0)} fps)`;
     },
     parseInt
@@ -397,20 +403,71 @@
       setDisabled("aetarget-csi0", "wrap-aetarget-csi0", !cam.controls.ae);
       updateSliderValue("aetarget-csi0", "val-aetarget-csi0", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
     } else {
-      setDisabled("evbias-csi1", "wrap-evbias-csi1", !cam.controls.ae);
-      const ev = cam.controls.ev_bias_stops;
-      updateSliderValue("evbias-csi1", "val-evbias-csi1", cam.controls.ev_bias, `${ev >= 0 ? "+" : ""}${ev.toFixed(1)} EV`);
+      const isImx477 = cam.driver === "imx477";
+      if (csi1Driver !== cam.driver) {
+        csi1Driver = cam.driver || "vd56g3";
+        const tpSel = document.getElementById("testpat-csi1");
+        if (tpSel) {
+          tpSel.innerHTML = isImx477
+            ? '<option value="0">Disabled (Live Sensor)</option><option value="1">Color Bars</option><option value="2">Solid Color</option><option value="3">Grey Color Bars</option><option value="4">PN9</option>'
+            : '<option value="0">Disabled (Live Sensor)</option><option value="1">Solid Color</option><option value="2">Vertical Color Bars</option><option value="3">Horizontal Gray Scale</option><option value="4">Vertical Gray Scale</option><option value="5">Diagonal Gray Scale</option><option value="6">Pseudo Random</option>';
+        }
+      }
+      const titleEl = document.getElementById("title-csi1");
+      const subEl = document.getElementById("sub-csi1");
+      if (titleEl) titleEl.textContent = `CSI1 — ${cam.sensor || "Camera 1"}`;
+      if (subEl) {
+        subEl.textContent = isImx477
+          ? "Arducam B0242 4-lane MIPI CSI-2, rolling shutter"
+          : "STEVAL-66GYMAI1 on PCB4188D, global shutter";
+      }
+      const aeLabel = document.getElementById("aelabel-csi1");
+      if (aeLabel) aeLabel.textContent = isImx477 ? "Software auto exposure" : "Hardware auto exposure";
 
-      const lockEl = document.getElementById("aelock-csi1");
-      if (lockEl) lockEl.checked = !!cam.controls.ae_lock;
-      setDisabled("aelock-csi1", "wrap-aelock-csi1", !cam.controls.ae);
+      const wrapAeTgt = document.getElementById("wrap-aetarget-csi1");
+      const wrapEvBias = document.getElementById("wrap-evbias-csi1");
+      const wrapAeLock = document.getElementById("wrap-aelock-csi1");
+      if (wrapAeTgt) wrapAeTgt.style.display = isImx477 ? "" : "none";
+      if (wrapEvBias) wrapEvBias.style.display = isImx477 ? "none" : "";
+      if (wrapAeLock) wrapAeLock.style.display = isImx477 ? "none" : "";
+
+      if (isImx477) {
+        setDisabled("aetarget-csi1", "wrap-aetarget-csi1", !cam.controls.ae);
+        updateSliderValue("aetarget-csi1", "val-aetarget-csi1", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
+      } else {
+        setDisabled("evbias-csi1", "wrap-evbias-csi1", !cam.controls.ae);
+        const ev = cam.controls.ev_bias_stops;
+        updateSliderValue("evbias-csi1", "val-evbias-csi1", cam.controls.ev_bias, `${ev >= 0 ? "+" : ""}${ev.toFixed(1)} EV`);
+
+        const lockEl = document.getElementById("aelock-csi1");
+        if (lockEl) lockEl.checked = !!cam.controls.ae_lock;
+        setDisabled("aelock-csi1", "wrap-aelock-csi1", !cam.controls.ae);
+      }
+
+      const expInp = document.getElementById("exp-csi1");
+      if (expInp && cam.controls.exposure_max) {
+        expInp.min = String(cam.controls.exposure_min || 4);
+        expInp.max = String(cam.controls.exposure_max);
+      }
+      const gainInp = document.getElementById("gain-csi1");
+      if (gainInp && cam.controls.analogue_gain_max) {
+        gainInp.max = String(cam.controls.analogue_gain_max);
+      }
+      const vbInp = document.getElementById("vblank-csi1");
+      if (vbInp && cam.controls.vblank_max) {
+        vbInp.min = String(cam.controls.vblank_min || 48);
+        vbInp.max = String(cam.controls.vblank_max);
+      }
 
       setDisabled("dgain-csi1", "wrap-dgain-csi1", cam.controls.ae);
       const dg = cam.controls.digital_gain || 256;
       updateSliderValue("dgain-csi1", "val-dgain-csi1", dg, `${(dg / 256).toFixed(2)}×`);
 
-      const vb = cam.controls.vblank || 808;
-      const nomFps = 160800000 / (1236 * (1360 + vb));
+      setDisabled("vblank-csi1", "wrap-vblank-csi1", isImx477 && cam.controls.ae);
+      const vb = cam.controls.vblank || (isImx477 ? 813 : 808);
+      const nomFps = isImx477
+        ? 840000000 / (6000 * (1520 + vb))
+        : 160800000 / (1236 * (1360 + vb));
       updateSliderValue("vblank-csi1", "val-vblank-csi1", vb, `${vb} (~${nomFps.toFixed(0)} fps)`);
 
       const tp = cam.controls.test_pattern || 0;

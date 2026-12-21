@@ -34,6 +34,7 @@ from isp import (
     BayerIsp,
     FrameStats,
     Imx219SoftwareAE,
+    Imx477SoftwareAE,
     IspSettings,
     compute_h3a_stats,
     wb_highlight_global_gain,
@@ -115,6 +116,8 @@ class CameraWorker:
     def __init__(self, info: MediaCameraInfo):
         self.info = info
         self.is_imx219 = info.driver == "imx219"
+        self.is_imx477 = info.driver == "imx477"
+        self.is_sw_ae = self.is_imx219 or self.is_imx477
 
         if self.is_imx219:
             self.width = 1640
@@ -122,11 +125,42 @@ class CameraWorker:
             self.mbus_fmt = "SRGGB10_1X10"
             self.fourcc = "RG10"
             self.isp = BayerIsp(bayer="RGGB", bits=10, black_level=64)
-            self.sw_ae: Optional[Imx219SoftwareAE] = Imx219SoftwareAE(target_luma=0.24)
+            self.sw_ae: Optional[Any] = Imx219SoftwareAE(target_luma=0.24)
             self.sensor_label = "Sony IMX219"
-            self.port_label = "CSI0"
+            self.port_label = info.cam_id.upper()
             self.shutter_type = "Rolling shutter"
             self.bit_depth = 10
+            self.default_dpc_strength = 50
+            self.default_exposure = 1600
+            self.default_analogue_gain = 160
+            self.default_vblank = 475
+            self.exposure_min = 4
+            self.exposure_max = 5700
+            self.exposure_offset = 4
+            self.analogue_gain_max = 232
+            self.vblank_min = 32
+            self.vblank_max = 5000
+        elif self.is_imx477:
+            self.width = 2028
+            self.height = 1520
+            self.mbus_fmt = "SRGGB10_1X10"
+            self.fourcc = "RG10"
+            self.isp = BayerIsp(bayer="RGGB", bits=10, black_level=64)
+            self.sw_ae = Imx477SoftwareAE(target_luma=0.24)
+            self.sensor_label = "Sony IMX477"
+            self.port_label = info.cam_id.upper()
+            self.shutter_type = "Rolling shutter (4-lane)"
+            self.bit_depth = 10
+            self.default_dpc_strength = 30
+            self.default_exposure = 1600
+            self.default_analogue_gain = 0
+            self.default_vblank = 813
+            self.exposure_min = 4
+            self.exposure_max = 8000
+            self.exposure_offset = 22
+            self.analogue_gain_max = 978
+            self.vblank_min = 48
+            self.vblank_max = 12000
         else:
             self.width = 1120
             self.height = 1360
@@ -135,12 +169,21 @@ class CameraWorker:
             self.isp = BayerIsp(bayer="GRBG", bits=10, black_level=64)
             self.sw_ae = None
             self.sensor_label = "ST VD66GY"
-            self.port_label = "CSI1"
+            self.port_label = info.cam_id.upper()
             self.shutter_type = "Global shutter"
             self.bit_depth = 10
+            self.default_dpc_strength = 15
+            self.default_exposure = 1420
+            self.default_analogue_gain = 0
+            self.default_vblank = 808
+            self.exposure_min = 5
+            self.exposure_max = 2093
+            self.exposure_offset = 5
+            self.analogue_gain_max = 28
+            self.vblank_min = 110
+            self.vblank_max = 12000
 
         self.default_black_level = 64
-        self.default_dpc_strength = 50 if self.is_imx219 else 15
         self.settings = IspSettings(
             black_level=self.default_black_level,
             dpc_strength=self.default_dpc_strength,
@@ -149,10 +192,10 @@ class CameraWorker:
         self.ae_lock: bool = False
         self.ae_target: float = 0.24
         self.ev_bias: int = 8  # VD66GY index 0..16 (8 = 0.0 EV)
-        self.exposure: int = 1600 if self.is_imx219 else 1420
-        self.analogue_gain: int = 160 if self.is_imx219 else 0
+        self.exposure: int = self.default_exposure
+        self.analogue_gain: int = self.default_analogue_gain
         self.digital_gain: int = 256
-        self.vblank: int = 475 if self.is_imx219 else 808
+        self.vblank: int = self.default_vblank
         self.test_pattern: int = 0
         self._pending_test_pattern: Optional[int] = None
         self._desired_hw_isp: bool = True
@@ -203,6 +246,7 @@ class CameraWorker:
 
     def _export_state_unlocked(self) -> dict[str, Any]:
         return {
+            "driver": self.info.driver,
             "bit_depth": self.bit_depth,
             "settings": dict(self.settings.__dict__),
             "ae": self.ae_enabled,
@@ -222,8 +266,8 @@ class CameraWorker:
     def _load_persisted(self) -> None:
         all_state = load_persisted_settings()
         st = all_state.get(self.info.cam_id)
-        if isinstance(st, dict):
-            prev_bits = int(st.get("bit_depth", 10 if self.is_imx219 else 8))
+        if isinstance(st, dict) and st.get("driver", self.info.driver) == self.info.driver:
+            prev_bits = int(st.get("bit_depth", 10 if self.is_sw_ae else 8))
             s = st.get("settings")
             if isinstance(s, dict):
                 for k, v in s.items():
@@ -238,23 +282,23 @@ class CameraWorker:
             if "ev_bias" in st:
                 self.ev_bias = max(0, min(16, int(st["ev_bias"])))
             if "exposure" in st:
-                self.exposure = int(st["exposure"])
+                self.exposure = max(self.exposure_min, min(self.exposure_max, int(st["exposure"])))
             if "analogue_gain" in st:
-                self.analogue_gain = int(st["analogue_gain"])
+                self.analogue_gain = max(0, min(self.analogue_gain_max, int(st["analogue_gain"])))
             if "digital_gain" in st:
                 self.digital_gain = max(256, min(2048, int(st["digital_gain"])))
             if "vblank" in st:
                 vb = int(st["vblank"])
-                self.vblank = max(32, min(5000, vb)) if self.is_imx219 else max(110, min(64175, vb))
+                self.vblank = max(self.vblank_min, min(self.vblank_max, vb))
             if "hw_isp" in st:
                 self._desired_hw_isp = bool(st["hw_isp"])
             if self.settings.ae_metering not in ("average", "center"):
                 self.settings.ae_metering = "average"
             # Migrate legacy 8-bit CSI1 state to 10-bit dark-cal pedestal (64) & lighter VPAC DPC (15)
-            if (not self.is_imx219) and prev_bits < 10:
+            if (not self.is_sw_ae) and prev_bits < 10:
                 self.settings.black_level = self.default_black_level
                 self.settings.dpc_strength = self.default_dpc_strength
-                self.vblank = 808
+                self.vblank = self.default_vblank
 
         if self._lsc_path.is_file():
             try:
@@ -278,13 +322,17 @@ class CameraWorker:
 
     def _init_sensor_controls(self) -> None:
         assert self._subdev is not None
-        if self.is_imx219:
-            self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, 256)
+        if self.is_sw_ae:
+            if self.is_imx477:
+                self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, self.test_pattern)
+            self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, self.digital_gain)
             self._subdev.set_ctrl(V4L2_CID_VBLANK, self.vblank)
             self._subdev.set_ctrl(V4L2_CID_EXPOSURE, self.exposure)
             self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, self.analogue_gain)
             if self.sw_ae:
-                self.sw_ae.sync_from_manual(self.exposure, self.vblank, self.analogue_gain)
+                self.sw_ae.sync_from_manual(
+                    self.exposure, self.vblank, self.analogue_gain, self.digital_gain
+                )
         else:
             # VD66GY hardware AE, blanking, test pattern, and manual gain controls
             self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, self.test_pattern)
@@ -386,7 +434,7 @@ class CameraWorker:
                 with self._lock:
                     pending_tp = self._pending_test_pattern
                     self._pending_test_pattern = None
-                if pending_tp is not None and (not self.is_imx219) and self._subdev is not None:
+                if pending_tp is not None and (not self.is_sw_ae) and self._subdev is not None:
                     try:
                         self._cap.close()
                         ok_tp = self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, pending_tp)
@@ -565,8 +613,8 @@ class CameraWorker:
                     continue
                 jpg_bytes = jpg_buf.tobytes()
 
-                # Run software AE for IMX219 or read back hardware AE telemetry for VD66GY
-                if self.is_imx219 and ae_on and self.sw_ae is not None and self._subdev is not None:
+                # Run software AE for Sony IMX219/IMX477 or read back hardware AE telemetry for VD66GY
+                if self.is_sw_ae and ae_on and self.sw_ae is not None and self._subdev is not None:
                     self.sw_ae.target_luma = ae_target
                     changed, exp, vblank, again, dgain = self.sw_ae.step(stats.mean_luma, stats.p99_luma)
                     if changed:
@@ -583,7 +631,8 @@ class CameraWorker:
                             self.exposure = exp
                             self.vblank = vblank
                             self.analogue_gain = again
-                elif (not self.is_imx219) and self._subdev is not None and (self.frame_count % 12 == 0):
+                            self.digital_gain = dgain
+                elif (not self.is_sw_ae) and self._subdev is not None and (self.frame_count % 12 == 0):
                     hw_exp = self._subdev.get_ctrl(V4L2_CID_EXPOSURE)
                     hw_again = self._subdev.get_ctrl(V4L2_CID_ANALOGUE_GAIN)
                     hw_dgain = self._subdev.get_ctrl(V4L2_CID_DIGITAL_GAIN)
@@ -702,17 +751,18 @@ class CameraWorker:
                 self.ae_target = 0.24
                 self.ev_bias = 8
                 self.digital_gain = 256
-                if self.is_imx219:
-                    self.exposure = 1600
-                    self.vblank = 475
-                    self.analogue_gain = 160
+                self.exposure = self.default_exposure
+                self.vblank = self.default_vblank
+                self.analogue_gain = self.default_analogue_gain
+                if self.is_sw_ae:
+                    if self.is_imx477:
+                        self.test_pattern = 0
                     if self.sw_ae:
                         self.sw_ae.target_luma = self.ae_target
-                        self.sw_ae.sync_from_manual(self.exposure, self.vblank, self.analogue_gain)
+                        self.sw_ae.sync_from_manual(
+                            self.exposure, self.vblank, self.analogue_gain, self.digital_gain
+                        )
                 else:
-                    self.exposure = 1420
-                    self.analogue_gain = 0
-                    self.vblank = 808
                     if self.test_pattern != 0:
                         self.test_pattern = 0
                         self._pending_test_pattern = 0
@@ -766,31 +816,41 @@ class CameraWorker:
                 if m in ("average", "center"):
                     self.settings.ae_metering = m
 
-            if self.is_imx219:
+            if self.is_sw_ae:
                 if "ae" in payload:
                     self.ae_enabled = bool(payload["ae"])
                     if self.ae_enabled and self.sw_ae:
-                        self.sw_ae.sync_from_manual(self.exposure, self.vblank, self.analogue_gain)
+                        self.sw_ae.sync_from_manual(
+                            self.exposure, self.vblank, self.analogue_gain, self.digital_gain
+                        )
                 if "ae_target" in payload:
                     self.ae_target = max(0.08, min(0.55, float(payload["ae_target"])))
+                if self.is_imx477 and "test_pattern" in payload:
+                    tp = max(0, min(4, int(payload["test_pattern"])))
+                    if self._subdev is None or self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, tp):
+                        self.test_pattern = tp
                 if not self.ae_enabled and self._subdev is not None:
                     if "vblank" in payload:
-                        vb = max(32, min(5000, int(payload["vblank"])))
+                        vb = max(self.vblank_min, min(self.vblank_max, int(payload["vblank"])))
                         if self._subdev.set_ctrl(V4L2_CID_VBLANK, vb):
                             self.vblank = vb
                     if "exposure" in payload:
-                        max_exp = self.height + self.vblank - 4
-                        exp = max(4, min(max_exp, int(payload["exposure"])))
-                        if exp > self.height + self.vblank - 4:
-                            vb = max(32, exp - self.height + 8)
-                            self._subdev.set_ctrl(V4L2_CID_VBLANK, vb)
-                            self.vblank = vb
+                        max_exp = self.height + self.vblank - self.exposure_offset
+                        exp = max(self.exposure_min, min(self.exposure_max, int(payload["exposure"])))
+                        if exp > max_exp:
+                            vb = max(self.vblank_min, exp - self.height + self.exposure_offset + 4)
+                            if self._subdev.set_ctrl(V4L2_CID_VBLANK, vb):
+                                self.vblank = vb
                         if self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp):
                             self.exposure = exp
                     if "analogue_gain" in payload:
-                        ag = max(0, min(232, int(payload["analogue_gain"])))
+                        ag = max(0, min(self.analogue_gain_max, int(payload["analogue_gain"])))
                         if self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, ag):
                             self.analogue_gain = ag
+                    if "digital_gain" in payload:
+                        dg = max(256, min(2048, int(payload["digital_gain"])))
+                        if self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, dg):
+                            self.digital_gain = dg
             else:
                 # VD66GY hardware AE, AE lock, vblank, manual exposure/gains, and test pattern
                 if "ae" in payload:
@@ -882,21 +942,21 @@ class CameraWorker:
             "controls": {
                 "ae": self.ae_enabled,
                 "ae_lock": self.ae_lock,
-                "ae_mode": "Software AE" if self.is_imx219 else "Hardware AE",
+                "ae_mode": "Software AE" if self.is_sw_ae else "Hardware AE",
                 "ae_target": round(self.ae_target, 2),
                 "ev_bias": self.ev_bias,
                 "ev_bias_stops": round((self.ev_bias - 8) * 0.5, 1),
                 "exposure": self.exposure,
-                "exposure_min": 4 if self.is_imx219 else 5,
-                "exposure_max": 5700 if self.is_imx219 else 2093,
+                "exposure_min": self.exposure_min,
+                "exposure_max": self.exposure_max,
                 "analogue_gain": self.analogue_gain,
-                "analogue_gain_max": 232 if self.is_imx219 else 28,
+                "analogue_gain_max": self.analogue_gain_max,
                 "digital_gain": self.digital_gain,
                 "digital_gain_min": 256,
                 "digital_gain_max": 2048,
                 "vblank": self.vblank,
-                "vblank_min": 32 if self.is_imx219 else 110,
-                "vblank_max": 5000 if self.is_imx219 else 12000,
+                "vblank_min": self.vblank_min,
+                "vblank_max": self.vblank_max,
                 "test_pattern": self.test_pattern,
                 "awb": self.settings.awb,
                 "hw_isp": self.hw_isp_enabled and self.hw_isp_available,

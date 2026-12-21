@@ -229,7 +229,7 @@ class MediaCameraInfo:
 
 
 def discover_cameras() -> dict[str, MediaCameraInfo]:
-    """Scan /dev/media* and discover TI CSI2RX pipelines for IMX219 and VD66GY."""
+    """Scan /dev/media* and discover TI CSI2RX pipelines (IMX219, IMX477, VD66GY)."""
     found: dict[str, MediaCameraInfo] = {}
     for mdev in sorted(glob.glob("/dev/media*")):
         try:
@@ -264,7 +264,12 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
 
         sensor_entity = sensor_subdev = bridge_entity = csi2rx_entity = video_dev = None
         for name, node in entities:
-            if name.startswith("imx219 ") or name.startswith("vd56g3 ") or name.startswith("vd66gy "):
+            if (
+                name.startswith("imx219 ")
+                or name.startswith("imx477 ")
+                or name.startswith("vd56g3 ")
+                or name.startswith("vd66gy ")
+            ):
                 sensor_entity = name
                 sensor_subdev = node
             elif name.startswith("cdns_csi2rx"):
@@ -277,9 +282,16 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
         if not (sensor_entity and sensor_subdev and bridge_entity and video_dev):
             continue
 
+        port_id: Optional[str] = None
+        if "4500000.ticsi2rx" in out:
+            port_id = "csi0"
+        elif "4510000.ticsi2rx" in out:
+            port_id = "csi1"
+
         if sensor_entity.startswith("imx219"):
-            found["csi0"] = MediaCameraInfo(
-                cam_id="csi0",
+            cam_id = port_id or "csi0"
+            found[cam_id] = MediaCameraInfo(
+                cam_id=cam_id,
                 driver="imx219",
                 display_name="Sony IMX219 (RPi Cam v2)",
                 media_dev=mdev,
@@ -289,9 +301,23 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
                 bridge_entity=bridge_entity,
                 csi2rx_entity=csi2rx_entity,
             )
+        elif sensor_entity.startswith("imx477"):
+            cam_id = port_id or "csi1"
+            found[cam_id] = MediaCameraInfo(
+                cam_id=cam_id,
+                driver="imx477",
+                display_name="Sony IMX477 (4-Lane HQ)",
+                media_dev=mdev,
+                video_dev=video_dev,
+                sensor_entity=sensor_entity,
+                sensor_subdev=sensor_subdev,
+                bridge_entity=bridge_entity,
+                csi2rx_entity=csi2rx_entity,
+            )
         elif sensor_entity.startswith("vd56g3") or sensor_entity.startswith("vd66gy"):
-            found["csi1"] = MediaCameraInfo(
-                cam_id="csi1",
+            cam_id = port_id or "csi1"
+            found[cam_id] = MediaCameraInfo(
+                cam_id=cam_id,
                 driver="vd56g3",
                 display_name="ST VD66GY (Global Shutter)",
                 media_dev=mdev,
