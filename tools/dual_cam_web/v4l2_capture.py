@@ -204,12 +204,13 @@ VIDIOC_S_CTRL = _IOWR("V", 28, v4l2_control)
 VIDIOC_G_EXT_CTRLS = _IOWR("V", 71, v4l2_ext_controls)
 VIDIOC_S_EXT_CTRLS = _IOWR("V", 72, v4l2_ext_controls)
 
-# Standard V4L2 subdev control IDs used by imx219 and vd56g3/vd66gy
+# Standard V4L2 subdev control IDs used by imx219, imx477, and vd56g3/vd66gy
 V4L2_CID_EXPOSURE = 0x00980911
 V4L2_CID_EXPOSURE_AUTO = 0x009A0901
 V4L2_CID_AUTO_EXPOSURE_BIAS = 0x009A0913
 V4L2_CID_3A_LOCK = 0x009A091B
 V4L2_CID_VBLANK = 0x009E0901
+V4L2_CID_HBLANK = 0x009E0902
 V4L2_CID_ANALOGUE_GAIN = 0x009E0903
 V4L2_CID_TEST_PATTERN = 0x009F0903
 V4L2_CID_DIGITAL_GAIN = 0x009F0905
@@ -218,7 +219,7 @@ V4L2_CID_DIGITAL_GAIN = 0x009F0905
 @dataclass
 class MediaCameraInfo:
     cam_id: str          # "csi0" or "csi1"
-    driver: str          # "imx219" or "vd56g3"
+    driver: str          # "imx219", "imx477", or "vd56g3"
     display_name: str
     media_dev: str
     video_dev: str

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual CSI Camera Live Streaming Server for BeagleBone AI-64 (IMX219 + VD66GY)."""
+"""Dual CSI Camera Live Streaming Server for BeagleBone AI-64 (IMX219 + IMX477 / VD66GY)."""
 
 from __future__ import annotations
 
@@ -57,6 +57,7 @@ from v4l2_capture import (
     V4L2_CID_DIGITAL_GAIN,
     V4L2_CID_EXPOSURE,
     V4L2_CID_EXPOSURE_AUTO,
+    V4L2_CID_HBLANK,
     V4L2_CID_TEST_PATTERN,
     V4L2_CID_VBLANK,
     configure_media_pipeline,
@@ -67,6 +68,29 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATE_DIR = Path(__file__).resolve().parent / "state"
 SETTINGS_FILE = STATE_DIR / "settings.json"
 _STATE_LOCK = threading.Lock()
+
+IMX477_MODES: dict[str, dict[str, Any]] = {
+    "4056x3040": {
+        "width": 4056,
+        "height": 3040,
+        "label": "12.3 MP Full (4056×3040)",
+        "default_vblank": 64,
+        "default_exposure": 2400,
+        "exposure_max": 12000,
+        "vblank_max": 12000,
+        "min_fps": 24.0,
+    },
+    "2028x1520": {
+        "width": 2028,
+        "height": 1520,
+        "label": "2×2 Binned (2028×1520)",
+        "default_vblank": 64,
+        "default_exposure": 1400,
+        "exposure_max": 8000,
+        "vblank_max": 12000,
+        "min_fps": 30.0,
+    },
+}
 
 
 def _nv16_to_bgr(nv16_mm, w: int, h: int) -> np.ndarray:
@@ -130,6 +154,10 @@ class CameraWorker:
             self.port_label = info.cam_id.upper()
             self.shutter_type = "Rolling shutter"
             self.bit_depth = 10
+            self.pixel_rate = 364_800_000
+            self.line_length = 3560
+            self.sensor_mode = "1640x1232"
+            self.available_modes: list[dict[str, str]] = []
             self.default_dpc_strength = 50
             self.default_exposure = 1600
             self.default_analogue_gain = 160
@@ -141,26 +169,38 @@ class CameraWorker:
             self.vblank_min = 32
             self.vblank_max = 5000
         elif self.is_imx477:
-            self.width = 2028
-            self.height = 1520
+            self.sensor_mode = "4056x3040"
+            mcfg = IMX477_MODES[self.sensor_mode]
+            self.width = mcfg["width"]
+            self.height = mcfg["height"]
             self.mbus_fmt = "SRGGB10_1X10"
             self.fourcc = "RG10"
             self.isp = BayerIsp(bayer="RGGB", bits=10, black_level=64)
-            self.sw_ae = Imx477SoftwareAE(target_luma=0.24)
+            self.pixel_rate = 840_000_000
+            self.line_length = 4556
+            self.sw_ae = Imx477SoftwareAE(
+                target_luma=0.24,
+                height=self.height,
+                line_length=self.line_length,
+                min_fps=mcfg["min_fps"],
+            )
             self.sensor_label = "Sony IMX477"
             self.port_label = info.cam_id.upper()
             self.shutter_type = "Rolling shutter (4-lane)"
             self.bit_depth = 10
+            self.available_modes = [
+                {"id": k, "label": v["label"]} for k, v in IMX477_MODES.items()
+            ]
             self.default_dpc_strength = 30
-            self.default_exposure = 1600
+            self.default_exposure = mcfg["default_exposure"]
             self.default_analogue_gain = 0
-            self.default_vblank = 813
+            self.default_vblank = mcfg["default_vblank"]
             self.exposure_min = 4
-            self.exposure_max = 8000
+            self.exposure_max = mcfg["exposure_max"]
             self.exposure_offset = 22
             self.analogue_gain_max = 978
-            self.vblank_min = 48
-            self.vblank_max = 12000
+            self.vblank_min = 64
+            self.vblank_max = mcfg["vblank_max"]
         else:
             self.width = 1120
             self.height = 1360
@@ -172,6 +212,10 @@ class CameraWorker:
             self.port_label = info.cam_id.upper()
             self.shutter_type = "Global shutter"
             self.bit_depth = 10
+            self.pixel_rate = 160_800_000
+            self.line_length = 1236
+            self.sensor_mode = "1120x1360"
+            self.available_modes = []
             self.default_dpc_strength = 15
             self.default_exposure = 1420
             self.default_analogue_gain = 0
@@ -198,6 +242,7 @@ class CameraWorker:
         self.vblank: int = self.default_vblank
         self.test_pattern: int = 0
         self._pending_test_pattern: Optional[int] = None
+        self._pending_mode: Optional[str] = None
         self._desired_hw_isp: bool = True
 
         self._lock = threading.Lock()
@@ -218,7 +263,7 @@ class CameraWorker:
         self.h3a_active: bool = False
         self._viss_out_fourcc: str = "YUYV"
 
-        self._lsc_path: Path = STATE_DIR / f"lsc_{self.info.cam_id}.bin"
+        self._lsc_path: Path = self._make_lsc_path()
         self._pending_lsc_bytes: Optional[bytes] = None
         self._pending_lsc_clear: bool = False
         self._want_lsc_cal = threading.Event()
@@ -244,9 +289,36 @@ class CameraWorker:
 
         self._load_persisted()
 
+    def _make_lsc_path(self) -> Path:
+        return STATE_DIR / f"lsc_{self.info.cam_id}_{self.info.driver}_{self.width}x{self.height}.bin"
+
+    def _apply_imx477_mode_params_unlocked(self, mode_id: str) -> None:
+        mcfg = IMX477_MODES[mode_id]
+        self.sensor_mode = mode_id
+        self.width = mcfg["width"]
+        self.height = mcfg["height"]
+        self.default_exposure = mcfg["default_exposure"]
+        self.default_vblank = mcfg["default_vblank"]
+        self.exposure_max = mcfg["exposure_max"]
+        self.vblank_max = mcfg["vblank_max"]
+        self.exposure = max(self.exposure_min, min(self.exposure_max, self.default_exposure))
+        self.vblank = max(self.vblank_min, min(self.vblank_max, self.default_vblank))
+        self._lsc_path = self._make_lsc_path()
+        self._pending_lsc_bytes = None
+        self.settings.lsc_calibrated = False
+        if self._lsc_path.is_file():
+            try:
+                blob = self._lsc_path.read_bytes()
+                if len(blob) == VPAC_LSC_TABLE_BYTES:
+                    self._pending_lsc_bytes = blob
+                    self.settings.lsc_calibrated = True
+            except Exception:
+                pass
+
     def _export_state_unlocked(self) -> dict[str, Any]:
         return {
             "driver": self.info.driver,
+            "sensor_mode": self.sensor_mode,
             "bit_depth": self.bit_depth,
             "settings": dict(self.settings.__dict__),
             "ae": self.ae_enabled,
@@ -266,7 +338,10 @@ class CameraWorker:
     def _load_persisted(self) -> None:
         all_state = load_persisted_settings()
         st = all_state.get(self.info.cam_id)
-        if isinstance(st, dict) and st.get("driver", self.info.driver) == self.info.driver:
+        legacy_driver = "imx219" if self.info.cam_id == "csi0" else "vd56g3"
+        if isinstance(st, dict) and st.get("driver", legacy_driver) == self.info.driver:
+            if self.is_imx477 and st.get("sensor_mode") in IMX477_MODES:
+                self._apply_imx477_mode_params_unlocked(str(st["sensor_mode"]))
             prev_bits = int(st.get("bit_depth", 10 if self.is_sw_ae else 8))
             s = st.get("settings")
             if isinstance(s, dict):
@@ -324,6 +399,12 @@ class CameraWorker:
         assert self._subdev is not None
         if self.is_sw_ae:
             if self.is_imx477:
+                hb = self._subdev.get_ctrl(V4L2_CID_HBLANK)
+                if hb is not None and hb > 0:
+                    self.line_length = self.width + hb
+                if isinstance(self.sw_ae, Imx477SoftwareAE):
+                    min_fps = IMX477_MODES.get(self.sensor_mode, {}).get("min_fps", 24.0)
+                    self.sw_ae.configure_mode(self.height, self.line_length, min_fps=min_fps)
                 self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, self.test_pattern)
             self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, self.digital_gain)
             self._subdev.set_ctrl(V4L2_CID_VBLANK, self.vblank)
@@ -345,83 +426,105 @@ class CameraWorker:
                 self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, self.analogue_gain)
                 self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, self.digital_gain)
 
+    def _open_pipeline(self) -> None:
+        configure_media_pipeline(self.info, self.mbus_fmt, self.width, self.height)
+        if self._subdev is None:
+            self._subdev = SubdevControls(self.info.sensor_subdev)
+        self._init_sensor_controls()
+
+        self._cap = V4L2MmapCapture(
+            self.info.video_dev,
+            self.width,
+            self.height,
+            self.fourcc,
+            num_buffers=4,
+            export_dmabuf=True,
+        )
+        self._cap.open_and_start()
+        self.width = self._cap.width
+        self.height = self._cap.height
+
+        found_vpac = find_vpac_m2m_device()
+        found_msc = find_vpac_msc_device()
+        if found_vpac is not None:
+            use_nv16_msc = found_msc is not None
+            out_fcc = "NV16" if use_nv16_msc else "YUYV"
+            try:
+                self._vpac = VpacVissM2M(
+                    dev_path=found_vpac[0],
+                    width=self.width,
+                    height=self.height,
+                    in_fourcc=self.fourcc,
+                    out_fourcc=out_fcc,
+                    dmabuf_in=True,
+                    dmabuf_count=4,
+                    export_cap_dmabuf=use_nv16_msc,
+                )
+                self._viss_out_fourcc = out_fcc
+                if use_nv16_msc and self._vpac.cap_dmabuf_fd >= 0:
+                    # Keep live browser preview <= ~1024px wide (4x for 12.3 MP, 2x for <=2028px)
+                    scale = 4 if self.width > 2400 else 2
+                    msc_out_w = ((self.width // scale) + 3) & ~3
+                    msc_out_h = ((self.height // scale) + 1) & ~1
+                    try:
+                        self._msc = VpacMscM2M(
+                            dev_path=found_msc[0],
+                            in_width=self.width,
+                            in_height=self.height,
+                            out_width=msc_out_w,
+                            out_height=msc_out_h,
+                            in_fourcc="NV16",
+                            out_fourcc="NV12",
+                            dmabuf_in=True,
+                        )
+                    except Exception as msc_exc:
+                        sys.stderr.write(f"[{self.info.cam_id}] VPAC MSC0 init skipped: {msc_exc}\n")
+                        self._msc = None
+                        self._vpac.close()
+                        self._vpac = VpacVissM2M(
+                            dev_path=found_vpac[0],
+                            width=self.width,
+                            height=self.height,
+                            in_fourcc=self.fourcc,
+                            out_fourcc="YUYV",
+                            dmabuf_in=True,
+                            dmabuf_count=4,
+                        )
+                        self._viss_out_fourcc = "YUYV"
+                if self._pending_lsc_bytes is not None:
+                    try:
+                        self._vpac.set_lsc_table(self._pending_lsc_bytes)
+                        self._pending_lsc_bytes = None
+                    except Exception as lsc_exc:
+                        sys.stderr.write(f"[{self.info.cam_id}] Saved LSC upload failed: {lsc_exc}\n")
+                with self._lock:
+                    self.hw_isp_available = True
+                    self.hw_isp_enabled = self._desired_hw_isp
+                    self.msc_active = self._msc is not None
+                    self.hw_isp_backend = self._vpac.card
+            except Exception as exc:
+                sys.stderr.write(f"[{self.info.cam_id}] VPAC M2M init skipped: {exc}\n")
+                self._vpac = None
+                self._msc = None
+                with self._lock:
+                    self.hw_isp_available = False
+                    self.hw_isp_enabled = False
+                    self.msc_active = False
+
+    def _close_stream_pipeline(self) -> None:
+        if self._msc is not None:
+            self._msc.close()
+            self._msc = None
+        if self._vpac is not None:
+            self._vpac.close()
+            self._vpac = None
+        if self._cap is not None:
+            self._cap.close()
+            self._cap = None
+
     def _run(self) -> None:
         try:
-            configure_media_pipeline(self.info, self.mbus_fmt, self.width, self.height)
-            self._subdev = SubdevControls(self.info.sensor_subdev)
-            self._init_sensor_controls()
-
-            self._cap = V4L2MmapCapture(
-                self.info.video_dev,
-                self.width,
-                self.height,
-                self.fourcc,
-                num_buffers=4,
-                export_dmabuf=True,
-            )
-            self._cap.open_and_start()
-            self.width = self._cap.width
-            self.height = self._cap.height
-
-            found_vpac = find_vpac_m2m_device()
-            found_msc = find_vpac_msc_device()
-            if found_vpac is not None:
-                use_nv16_msc = found_msc is not None
-                out_fcc = "NV16" if use_nv16_msc else "YUYV"
-                try:
-                    self._vpac = VpacVissM2M(
-                        dev_path=found_vpac[0],
-                        width=self.width,
-                        height=self.height,
-                        in_fourcc=self.fourcc,
-                        out_fourcc=out_fcc,
-                        dmabuf_in=True,
-                        dmabuf_count=4,
-                        export_cap_dmabuf=use_nv16_msc,
-                    )
-                    self._viss_out_fourcc = out_fcc
-                    if use_nv16_msc and self._vpac.cap_dmabuf_fd >= 0:
-                        try:
-                            self._msc = VpacMscM2M(
-                                dev_path=found_msc[0],
-                                in_width=self.width,
-                                in_height=self.height,
-                                out_width=(self.width // 2) & ~1,
-                                out_height=(self.height // 2) & ~1,
-                                in_fourcc="NV16",
-                                out_fourcc="NV12",
-                                dmabuf_in=True,
-                            )
-                        except Exception as msc_exc:
-                            sys.stderr.write(f"[{self.info.cam_id}] VPAC MSC0 init skipped: {msc_exc}\n")
-                            self._msc = None
-                            # Fall back to YUYV if MSC failed to open
-                            self._vpac.close()
-                            self._vpac = VpacVissM2M(
-                                dev_path=found_vpac[0],
-                                width=self.width,
-                                height=self.height,
-                                in_fourcc=self.fourcc,
-                                out_fourcc="YUYV",
-                                dmabuf_in=True,
-                                dmabuf_count=4,
-                            )
-                            self._viss_out_fourcc = "YUYV"
-                    if self._pending_lsc_bytes is not None:
-                        try:
-                            self._vpac.set_lsc_table(self._pending_lsc_bytes)
-                            self._pending_lsc_bytes = None
-                        except Exception as lsc_exc:
-                            sys.stderr.write(f"[{self.info.cam_id}] Saved LSC upload failed: {lsc_exc}\n")
-                    with self._lock:
-                        self.hw_isp_available = True
-                        self.hw_isp_enabled = self._desired_hw_isp
-                        self.msc_active = self._msc is not None
-                        self.hw_isp_backend = self._vpac.card
-                except Exception as exc:
-                    sys.stderr.write(f"[{self.info.cam_id}] VPAC M2M init skipped: {exc}\n")
-                    self._vpac = None
-                    self._msc = None
+            self._open_pipeline()
 
             with self._lock:
                 self.status = "streaming"
@@ -430,6 +533,30 @@ class CameraWorker:
             last_t = time.monotonic()
             cached_stats = FrameStats()
             while not self._stop_event.is_set():
+                # Handle live sensor resolution mode switching (IMX477 12.3 MP <-> 2x2 Binned)
+                with self._lock:
+                    pending_mode = self._pending_mode
+                    self._pending_mode = None
+                if pending_mode is not None and self.is_imx477 and pending_mode in IMX477_MODES:
+                    try:
+                        self._close_stream_pipeline()
+                        with self._lock:
+                            self._apply_imx477_mode_params_unlocked(pending_mode)
+                            self.fps = 0.0
+                            self.hw_vpac_ms = 0.0
+                            self.hw_msc_ms = 0.0
+                            self.latest_hw_bgr = None
+                            self.latest_raw = None
+                            self._persist_unlocked()
+                        self._open_pipeline()
+                        last_t = time.monotonic()
+                    except Exception as mode_exc:
+                        sys.stderr.write(f"[{self.info.cam_id}] mode switch to {pending_mode} failed: {mode_exc}\n")
+                        with self._lock:
+                            self.status = "error"
+                            self.error = str(mode_exc)
+                        break
+
                 # Handle grabbed sensor controls (VD66GY test_pattern requires stream stop/start)
                 with self._lock:
                     pending_tp = self._pending_test_pattern
@@ -620,18 +747,22 @@ class CameraWorker:
                     if changed:
                         # Update vblank before exposure when raising vblank
                         if vblank > self.vblank:
-                            self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
-                            self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
+                            ok_vb = self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
+                            ok_ex = self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
                         else:
-                            self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
-                            self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
-                        self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, again)
-                        self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, dgain)
+                            ok_ex = self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
+                            ok_vb = self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
+                        ok_ag = self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, again)
+                        ok_dg = self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, dgain)
                         with self._lock:
-                            self.exposure = exp
-                            self.vblank = vblank
-                            self.analogue_gain = again
-                            self.digital_gain = dgain
+                            if ok_ex:
+                                self.exposure = exp
+                            if ok_vb:
+                                self.vblank = vblank
+                            if ok_ag:
+                                self.analogue_gain = again
+                            if ok_dg:
+                                self.digital_gain = dgain
                 elif (not self.is_sw_ae) and self._subdev is not None and (self.frame_count % 12 == 0):
                     hw_exp = self._subdev.get_ctrl(V4L2_CID_EXPOSURE)
                     hw_again = self._subdev.get_ctrl(V4L2_CID_ANALOGUE_GAIN)
@@ -825,6 +956,10 @@ class CameraWorker:
                         )
                 if "ae_target" in payload:
                     self.ae_target = max(0.08, min(0.55, float(payload["ae_target"])))
+                if self.is_imx477 and "sensor_mode" in payload:
+                    want_mode = str(payload["sensor_mode"])
+                    if want_mode in IMX477_MODES and want_mode != self.sensor_mode:
+                        self._pending_mode = want_mode
                 if self.is_imx477 and "test_pattern" in payload:
                     tp = max(0, min(4, int(payload["test_pattern"])))
                     if self._subdev is None or self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, tp):
@@ -834,6 +969,10 @@ class CameraWorker:
                         vb = max(self.vblank_min, min(self.vblank_max, int(payload["vblank"])))
                         if self._subdev.set_ctrl(V4L2_CID_VBLANK, vb):
                             self.vblank = vb
+                            max_exp = self.height + self.vblank - self.exposure_offset
+                            if self.exposure > max_exp:
+                                cur_exp = self._subdev.get_ctrl(V4L2_CID_EXPOSURE)
+                                self.exposure = cur_exp if cur_exp is not None else max(self.exposure_min, max_exp)
                     if "exposure" in payload:
                         max_exp = self.height + self.vblank - self.exposure_offset
                         exp = max(self.exposure_min, min(self.exposure_max, int(payload["exposure"])))
@@ -912,6 +1051,10 @@ class CameraWorker:
             "error": self.error,
             "width": self.width,
             "height": self.height,
+            "sensor_mode": self.sensor_mode,
+            "available_modes": self.available_modes,
+            "pixel_rate": self.pixel_rate,
+            "line_length": self.line_length,
             "preview_width": self.preview_res[0],
             "preview_height": self.preview_res[1],
             "pixel_format": self.fourcc,

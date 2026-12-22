@@ -4,14 +4,14 @@
 # BeagleBoard Debian 13.8 (v7.3-k3) on BeagleBone AI-64.
 #
 # Installs:
-#   - Dual CSI overlays (IMX219 + VD66GY) + mainline vd56g3.ko (via setup-cameras.sh)
+#   - Dual CSI overlays (IMX219 + IMX477 4-lane or VD66GY) + sensor module (via setup-cameras.sh)
 #   - /lib/firmware/j7-main-r5f0_0-fw (from firmware/vpac_viss_r5f/ or --fw PATH)
 #   - /lib/modules/$(uname -r)/updates/ti_vpac_viss_r5f.ko
 #   - /opt/ai64-cameras/tools/{dual_cam_web,vpac_isp} + /usr/local/bin/ai64-dual-cam-web
 #   - vpac-viss-r5f.service (enabled) and dual-cam-web.service (enabled with --enable-web)
 #
 # Usage:
-#   sudo ./platform/beagle-linux/scripts/install-beagle.sh [--fw /path/to/j7-main-r5f0_0-fw] [--enable-web]
+#   sudo ./platform/beagle-linux/scripts/install-beagle.sh [--csi1 imx477|vd66gy] [--fw /path/to/j7-main-r5f0_0-fw] [--enable-web]
 
 set -euo pipefail
 
@@ -19,11 +19,16 @@ ORIG_ARGS=("$@")
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 KVER="$(uname -r)"
+CSI1_CAM="imx477"
 FW_PATH=""
 ENABLE_WEB=0
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
+	--csi1)
+		CSI1_CAM="${2:?--csi1 requires imx477 or vd66gy}"
+		shift 2
+		;;
 	--fw)
 		FW_PATH="${2:?--fw requires a path}"
 		shift 2
@@ -65,8 +70,8 @@ if [[ -z "$FW_PATH" ]]; then
 	fi
 fi
 
-# 2. Install CSI overlays + mainline vd56g3.ko + extlinux.conf entries
-"$HERE/setup-cameras.sh"
+# 2. Install CSI overlays + out-of-tree CSI1 sensor module + extlinux.conf entries
+"$HERE/setup-cameras.sh" --csi1 "$CSI1_CAM"
 
 # 3. Install bare-metal R5F firmware
 install -d /lib/firmware

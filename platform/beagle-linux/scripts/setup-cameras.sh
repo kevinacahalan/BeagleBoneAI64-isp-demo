@@ -59,6 +59,7 @@ if [[ "$CSI1_CAM" == "imx477" ]]; then
 	install -d "/lib/modules/${KVER}/updates"
 	install -m 0644 "$ROOT/drivers/imx477/imx477.ko" "/lib/modules/${KVER}/updates/imx477.ko"
 	/usr/sbin/depmod -a "$KVER"
+	rm -f /etc/modules-load.d/vd56g3.conf
 	echo "imx477" > /etc/modules-load.d/imx477.conf
 	echo "[+] Installed /lib/modules/${KVER}/updates/imx477.ko"
 elif ! /usr/sbin/modinfo vd56g3 >/dev/null 2>&1; then
@@ -75,9 +76,12 @@ elif ! /usr/sbin/modinfo vd56g3 >/dev/null 2>&1; then
 	install -d "/lib/modules/${KVER}/updates"
 	install -m 0644 "$TMPMOD/vd56g3.ko" "/lib/modules/${KVER}/updates/vd56g3.ko"
 	/usr/sbin/depmod -a "$KVER"
+	rm -f /etc/modules-load.d/imx477.conf
 	echo "vd56g3" > /etc/modules-load.d/vd56g3.conf
 	echo "[+] Installed /lib/modules/${KVER}/updates/vd56g3.ko"
 else
+	rm -f /etc/modules-load.d/imx477.conf
+	echo "vd56g3" > /etc/modules-load.d/vd56g3.conf
 	echo "[+] vd56g3 kernel module already installed."
 fi
 
@@ -110,6 +114,50 @@ done
 
 if [[ -f "$EXTLINUX" ]]; then
 	[[ -f "${EXTLINUX}.cameras-bak" ]] || cp -f "$EXTLINUX" "${EXTLINUX}.cameras-bak"
+	OTHER_CSI1_CAM="vd66gy"
+	[[ "$CSI1_CAM" == "vd66gy" ]] && OTHER_CSI1_CAM="imx477"
+	DROP_OV="/overlays/k3-j721e-beagleboneai64-csi1-${OTHER_CSI1_CAM}.dtbo"
+	WANT_CMA=""
+	[[ "$CSI1_CAM" == "imx477" ]] && WANT_CMA="cma=256M"
+
+	tmp_ext="$(mktemp)"
+	awk -v drop="$DROP_OV" -v want_cma="$WANT_CMA" '
+		BEGIN { def = ""; in_def = 0; seen_lbl = 0 }
+		{ sub(/\r$/, "", $0); lines[NR] = $0 }
+		/^default[[:space:]]+/ {
+			d = $0; sub(/^default[[:space:]]+/, "", d); sub(/[[:space:]]+$/, "", d); def = d
+		}
+		END {
+			for (i = 1; i <= NR; i++) {
+				line = lines[i]
+				if (line ~ /^label[[:space:]]+/) {
+					lbl = line; sub(/^label[[:space:]]+/, "", lbl); sub(/[[:space:]]+$/, "", lbl)
+					seen_lbl++
+					in_def = (def != "" ? (lbl == def) : (seen_lbl == 1))
+				}
+				if (in_def && line ~ /^[[:space:]]*fdtoverlays[[:space:]]+/) {
+					n = split(line, tok, /[[:space:]]+/)
+					out = "    fdtoverlays"
+					for (k = 2; k <= n; k++) {
+						if (tok[k] != "" && tok[k] != drop) out = out " " tok[k]
+					}
+					line = out
+				}
+				if (in_def && want_cma != "" && line ~ /^[[:space:]]*append[[:space:]]+/) {
+					if (line ~ /(^|[[:space:]])cma=[^[:space:]]+/) {
+						gsub(/cma=[^[:space:]]+/, want_cma, line)
+					} else {
+						sub(/[[:space:]]+$/, "", line)
+						line = line " " want_cma
+					}
+				}
+				print line
+			}
+		}
+	' "$EXTLINUX" > "$tmp_ext"
+	cp -f "$tmp_ext" "$EXTLINUX"
+	rm -f "$tmp_ext"
+
 	for ov in "${CAM_OVERLAYS[@]}"; do
 		WANT="/overlays/$ov"
 		tmp_ext="$(mktemp)"
@@ -142,7 +190,7 @@ if [[ -f "$EXTLINUX" ]]; then
 		rm -f "$tmp_ext"
 	done
 	sync
-	echo "[+] Enabled camera overlays in $EXTLINUX"
+	echo "[+] Enabled camera overlays in $EXTLINUX (CSI1=${CSI1_CAM}${WANT_CMA:+, $WANT_CMA})"
 fi
 
 echo ""

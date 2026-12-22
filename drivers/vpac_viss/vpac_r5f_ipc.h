@@ -14,11 +14,11 @@
 #define VPAC_R5F_SHM_PHYS      0xA2000000ULL
 #define VPAC_R5F_SHM_SIZE      0x00010000U /* 64 KB mapped by Linux frontend */
 #define VPAC_R5F_DMA_OFF       0x00001000U /* R5F-owned UDMA rings & TR9 descs (12 KB) */
-#define VPAC_R5F_LSC_OFF       0x00004000U /* Custom 2D Flat-Field LSC table (4 KB) */
-#define VPAC_R5F_H3A_OFF       0x00005000U /* Hardware H3A AE/AWB stats buffer (12 KB) */
+#define VPAC_R5F_LSC_OFF       0x00004000U /* Custom 2D Flat-Field LSC table (16 KB, up to 12.3 MP) */
+#define VPAC_R5F_H3A_OFF       0x00008000U /* Reserved H3A buffer region */
 
 #define VPAC_R5F_MAGIC         0x56504143U /* "VPAC" */
-#define VPAC_R5F_VERSION       2U
+#define VPAC_R5F_VERSION       3U
 
 #define VPAC_R5F_STATE_BOOTING 0U
 #define VPAC_R5F_STATE_READY   1U

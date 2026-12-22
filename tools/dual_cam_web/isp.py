@@ -444,28 +444,58 @@ class Imx219SoftwareAE:
 
 
 class Imx477SoftwareAE:
-    """Damped software auto-exposure controller for 4-lane Sony IMX477 (2028x1520).
+    """Mode-aware damped software auto-exposure controller for 4-lane Sony IMX477.
 
-    At 2028x1520 (pixel_rate=840 MHz, line_length=6000 px => 7.143 us/line):
-      - vblank=813  (2333 lines) = 60.0 FPS
-      - vblank=3147 (4667 lines) = 30.0 FPS
-
-    Partitions total EV (exposure_lines * analog_gain * digital_gain) to hold
-    a >= 30 FPS sensor floor (and 60 FPS in well-lit scenes):
-      1) exposure 4..2310 lines at vblank=813 (60 FPS) and gain=1x
-      2) exposure 2310..4645 lines (60 -> 30 FPS) at gain=1x
-      3) analog gain up to 22.26x (reg=978) while locked at 30 FPS
-      4) digital gain up to 4.0x (reg=1024) while still locked at 30 FPS
+    Dynamically adapts to both full 12.3 MP (4056x3040) and 2x2 binned (2028x1520)
+    modes and any configured CSI-2 link frequency / line_length:
+      1) Holds minimum vblank (maximum theoretical FPS, e.g. 59.4 fps @ 12.3 MP or
+         114+ fps @ 2028x1520 at 1050 MHz link) while ramping exposure up to max_fast
+      2) Smoothly extends exposure/vblank down to the FPS floor (24 fps @ 12.3 MP,
+         30 fps @ 2028x1520) at analog gain = 1x
+      3) Ramps analog gain up to 22.26x (reg=978) while holding the FPS floor
+      4) Ramps digital gain up to 4.0x (reg=1024) in very dark scenes
     """
 
-    def __init__(self, target_luma: float = 0.24):
+    PIXEL_RATE = 840_000_000
+    VBLANK_MIN = 64
+    EXPOSURE_OFFSET = 22
+
+    def __init__(
+        self,
+        target_luma: float = 0.24,
+        height: int = 3040,
+        line_length: int = 4556,
+        min_fps: float = 24.0,
+    ):
         self.target_luma = target_luma
+        self.height = height
+        self.line_length = line_length
+        self.min_fps = min_fps
+        self.vblank_fast = self.VBLANK_MIN
+        self.exp_fast = 3066
+        self.vblank_floor = 2626
+        self.exp_floor = 5644
         self.ev: float = 2000.0
         self.cooldown: int = 0
         self.last_exposure: int = 1600
-        self.last_vblank: int = 813
+        self.last_vblank: int = self.VBLANK_MIN
         self.last_again: int = 0
         self.last_dgain: int = 256
+        self.configure_mode(height, line_length, min_fps)
+
+    def configure_mode(self, height: int, line_length: int, min_fps: Optional[float] = None) -> None:
+        self.height = max(16, int(height))
+        self.line_length = max(1000, int(line_length))
+        if min_fps is not None:
+            self.min_fps = max(5.0, float(min_fps))
+
+        self.vblank_fast = self.VBLANK_MIN
+        self.exp_fast = max(4, self.height + self.vblank_fast - self.EXPOSURE_OFFSET)
+
+        floor_frame_lines = int(round(self.PIXEL_RATE / (self.line_length * self.min_fps)))
+        self.vblank_floor = max(self.vblank_fast, floor_frame_lines - self.height)
+        self.exp_floor = max(self.exp_fast, self.height + self.vblank_floor - self.EXPOSURE_OFFSET)
+        self.cooldown = 0
 
     @staticmethod
     def gain_to_reg(gain_x: float) -> int:
@@ -499,27 +529,30 @@ class Imx477SoftwareAE:
         if 0.92 <= ratio <= 1.08:
             return False, self.last_exposure, self.last_vblank, self.last_again, self.last_dgain
 
+        max_ev = float(self.exp_floor) * 22.26 * 4.0
         step_factor = float(np.clip(ratio ** 0.55, 0.55, 1.85))
-        self.ev = float(np.clip(self.ev * step_factor, 10.0, 4645.0 * 22.26 * 4.0))
+        self.ev = float(np.clip(self.ev * step_factor, 10.0, max_ev))
 
         dgain = 256
-        if self.ev <= 2310.0:
+        if self.ev <= float(self.exp_fast):
             exp = max(4, int(round(self.ev)))
-            vblank = 813
+            vblank = self.vblank_fast
             again = 0
-        elif self.ev <= 4645.0:
-            exp = min(4645, int(round(self.ev)))
-            vblank = max(813, exp - 1520 + 22)
+        elif self.ev <= float(self.exp_floor):
+            exp = min(self.exp_floor, int(round(self.ev)))
+            vblank = max(self.vblank_fast, exp - self.height + self.EXPOSURE_OFFSET)
             again = 0
-        elif self.ev <= 4645.0 * 22.26:
-            exp = 4645
-            vblank = 3147
-            again = self.gain_to_reg(self.ev / 4645.0)
+        elif self.ev <= float(self.exp_floor) * 22.26:
+            exp = self.exp_floor
+            vblank = self.vblank_floor
+            again = self.gain_to_reg(self.ev / float(self.exp_floor))
         else:
-            exp = 4645
-            vblank = 3147
+            exp = self.exp_floor
+            vblank = self.vblank_floor
             again = 978
-            dgain = int(np.clip(round(256.0 * (self.ev / (4645.0 * 22.26))), 256, 1024))
+            dgain = int(
+                np.clip(round(256.0 * (self.ev / (float(self.exp_floor) * 22.26))), 256, 1024)
+            )
 
         changed = (
             abs(exp - self.last_exposure) >= 2

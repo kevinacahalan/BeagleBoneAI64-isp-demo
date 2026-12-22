@@ -33,7 +33,7 @@
 #define MIN_W 64
 #define MAX_W 4096
 #define MIN_H 16
-#define MAX_H 2464
+#define MAX_H 3072
 #define DEF_W 1640
 #define DEF_H 1232
 

@@ -2,8 +2,8 @@
 
 This repository supports **two Linux 7.3 workflows on the BeagleBone AI-64 (TDA4VM / J721E)**:
 
-1. **BeagleBoard Debian 13.8 (`bbai64-debian-13.8-iot-v7.3-k3`)**: flash the official BeagleBoard.org Debian image, build the bare-metal R5F firmware, and run `install-beagle.sh` to persistently install camera overlays, `vd56g3.ko`, `ti_vpac_viss_r5f.ko`, systemd units, and the live web viewer.
-2. **Yocto Poky 7.3 (`platform/yocto/`, `meta-ai64`)**: build a minimal, self-contained Poky Linux image (`ai64-camera-image`, ~95 MiB `.wic.xz`) with `kas-container` that bakes the CSI0/CSI1 overlays, in-tree camera drivers, bare-metal R5F ISP firmware, V4L2 M2M kernel modules, `vpac-viss-r5f.service`, headless OpenCV, and web viewer directly into a flashable SD image.
+1. **BeagleBoard Debian 13.8 (`bbai64-debian-13.8-iot-v7.3-k3`)**: flash the official BeagleBoard.org Debian image, build the bare-metal R5F firmware, and run `install-beagle.sh` (`--csi1 imx477|vd66gy`) to persistently install camera overlays, `imx477.ko` or `vd56g3.ko`, `ti_vpac_viss_r5f.ko`, systemd units, and the live web viewer.
+2. **Yocto Poky 7.3 (`platform/yocto/`, `meta-ai64`)**: build a minimal, self-contained Poky Linux image (`ai64-camera-image`, ~95 MiB `.wic.xz`) with `kas-container` that bakes the CSI0/CSI1 overlays (`imx219`, 4-lane `imx477`, `vd66gy`), `cma=256M`, camera drivers, bare-metal R5F ISP firmware, V4L2 M2M kernel modules, `vpac-viss-r5f.service`, headless OpenCV, and web viewer directly into a flashable SD image.
 
 Both paths run the **exact same VPAC0/VISS0+MSC0 hardware ISP engine, bare-metal R5F firmware, and camera overlays** on live silicon.
 
@@ -15,7 +15,7 @@ Both paths run the **exact same VPAC0/VISS0+MSC0 hardware ISP engine, bare-metal
 | --- | --- | --- |
 | **Best for** | Fast bring-up, on-board kernel module iteration, `apt` packages, Python/OpenCV debugging | Minimal reproducible embedded image, clean single-flash deployment, CI/appliance builds |
 | **Kernel & U-Boot** | BeagleBoard.org `7.3.x-arm64-k3` (`7.3.5-arm64-k3-r13`) | TI `linux-ti-staging` `7.3.5` + TI U-Boot `2027.01` (`TI_PREFERRED_BSP = "ti-7_3"`) |
-| **Sensor drivers (`imx219` + `vd56g3`)** | `imx219` in-tree; `setup-cameras.sh` compiles mainline `vd56g3.ko` against `/lib/modules/$(uname -r)/build` | Both `imx219` and `vd56g3` (plus `j721e-csi2rx` & `v4l2-mem2mem`) enabled in kernel via `cameras.cfg` |
+| **Sensor drivers (`imx219`, `imx477`, `vd56g3`)** | `imx219` in-tree; `setup-cameras.sh --csi1 imx477\|vd66gy` builds `imx477.ko` (from repo) or mainline `vd56g3.ko` against `/lib/modules/$(uname -r)/build` | `imx219` & `vd56g3` in-tree (`cameras.cfg`) + out-of-tree 4-lane `imx477.ko` (`imx477` recipe); `cma=256M` default |
 | **R5F stop/restart support** | Works on boot; see Debian remoteproc notes when restarting `mcu2_0` | Includes `0001-remoteproc-k3-r5-keep-split-mode-cores-powered-on-stop.patch` for clean `mcu2_0` stop/restart |
 | **VPAC ISP firmware & modules** | Build R5F ELF on PC (`make -C firmware/vpac_viss_r5f`) and `.ko` on-board (`make -C drivers/vpac_viss_r5f`) | Baked into rootfs (`/lib/firmware/j7-main-r5f0_0-fw`, `ti_vpac_viss_r5f.ko`, `ti_vpac_viss.ko`) |
 | **Device-tree overlays** | Built and enabled in `/boot/firmware/extlinux/extlinux.conf` by `setup-cameras.sh` (1 reboot) | Baked into `/boot/firmware/overlays/` and `extlinux.conf` at image build time |
@@ -75,7 +75,7 @@ sudo reboot
 ```
 
 `install-beagle.sh`:
-- Runs `setup-cameras.sh` (compiles and installs mainline `vd56g3.ko` matching the running kernel if absent, builds and validates both CSI overlays with `fdtoverlay`, and appends them to `/boot/firmware/extlinux/extlinux.conf` while preserving existing entries).
+- Runs `setup-cameras.sh` (pass `--csi1 imx477` *(default)* or `--csi1 vd66gy` — builds and installs `imx477.ko` or mainline `vd56g3.ko`, builds and validates the selected CSI overlays with `fdtoverlay`, strips any conflicting CSI1 overlay, ensures `cma=256M` for IMX477, and updates `/boot/firmware/extlinux/extlinux.conf` while preserving existing entries).
 - Installs `/lib/firmware/j7-main-r5f0_0-fw`, builds and installs `/lib/modules/$(uname -r)/updates/ti_vpac_viss_r5f.ko`, installs `/opt/ai64-cameras/tools/` + `/usr/local/bin/ai64-dual-cam-web`, and enables `vpac-viss-r5f.service` (pass `--enable-web` to also auto-start `dual-cam-web.service`).
 
 ### 4. Verify and Start the Web Viewer
@@ -123,7 +123,7 @@ xz -dc platform/yocto/build/deploy-ti/images/beaglebone-ai64/ai64-camera-image-b
 
 ### 3. Boot & Run Immediately
 
-Boot the board and log in as `root` (no password; DHCP on Ethernet via Dropbear SSH, or serial console `ttyS2` `115200 8N1`). Both CSI overlays, `imx219`/`vd56g3`, `/lib/firmware/j7-main-r5f0_0-fw`, `ti_vpac_viss_r5f.ko` (auto-loaded via `vpac-viss-r5f.service`), `ti_vpac_viss.ko`, and `/opt/ai64-cameras/tools/` are already installed:
+Boot the board and log in as `root` (no password; DHCP on Ethernet via Dropbear SSH, or serial console `ttyS2` `115200 8N1`). The default `extlinux.conf` entry boots CSI0 `imx219` + CSI1 4-lane `imx477` with `cma=256M` (an alternate `microSD (CSI1 VD66GY)` boot entry selects ST VD66GY). Camera drivers (`imx219`/`imx477`/`vd56g3`), `/lib/firmware/j7-main-r5f0_0-fw`, `ti_vpac_viss_r5f.ko` (auto-loaded via `vpac-viss-r5f.service`), `ti_vpac_viss.ko`, and `/opt/ai64-cameras/tools/` are already installed:
 
 ```bash
 # Confirm kernel, CSI media graphs, and VPAC0 VISS0+MSC0 hardware ISP

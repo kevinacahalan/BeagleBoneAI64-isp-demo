@@ -84,7 +84,12 @@
 				clock-lanes = <0>;
 				data-lanes = <1 2 3 4>;
 				clock-noncontinuous;
-				link-frequencies = /bits/ 64 <450000000>;
+				/*
+				 * 1050 MHz DDR = 2.1 Gbps/lane x 4 = 8.4 Gbps (IMX477 datasheet max;
+				 * J721E cdns_dphy_rx Band 21 2000-2250 Mbps, bit-exact 59.4 fps @ 12.3 MP).
+				 * Avoid 750 MHz (1500 Mbps sits on the Band 18/19 boundary).
+				 */
+				link-frequencies = /bits/ 64 <1050000000>;
 			};
 		};
 	};

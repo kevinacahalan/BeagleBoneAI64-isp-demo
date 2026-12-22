@@ -1,6 +1,6 @@
 # BeagleBone AI-64 Hardware ISP Demo (TI VPAC0)
 
-Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on the **BeagleBone AI-64 (TDA4VM / J721E)** through standard Linux V4L2 M2M (`/dev/videoN`) — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72) across BeagleBoard Debian 13.8 (`v7.3-k3`) and Yocto Poky 7.3. Dual MIPI CSI-2 camera overlays (Sony IMX219 & ST VD66GY) and a browser tuning UI are included as a working end-to-end demo; the V4L2 M2M ISP itself is sensor-agnostic and accepts any raw Bayer (`RG10`/`BA10`/`GRBG`) stream or buffer.
+Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on the **BeagleBone AI-64 (TDA4VM / J721E)** through standard Linux V4L2 M2M (`/dev/videoN`) — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72) across BeagleBoard Debian 13.8 (`v7.3-k3`) and Yocto Poky 7.3. Dual MIPI CSI-2 camera overlays (Sony IMX219, 4-lane 12.3 MP Sony IMX477, and ST VD66GY) and a browser tuning UI are included as a working end-to-end demo; the V4L2 M2M ISP itself is sensor-agnostic and accepts any raw Bayer (`RG10`/`BA10`/`GRBG`) stream or buffer up to `4056×3040` (12.3 MP).
 
 **[Get it running](#quick-start)** · **[Benchmarks](#live-silicon-performance)** · **[Option 1 vs. Option 2](#driver-architecture-option-1-vs-option-2)** · **[Use as a reference](#reference--repository-map)**
 
@@ -14,9 +14,9 @@ Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on
 
 - **Board:** BeagleBone AI-64 (TDA4VM / J721E GP) + microSD card + Ethernet/SSH
 - **Cameras *(demo sensors — V4L2 M2M ISP is sensor-agnostic)*:**
-  - **CSI0:** Sony **IMX219** (Raspberry Pi Camera v2, 10-bit `1640×1232` `RG10`)
-  - **CSI1 *(optional)*:** ST **VD66GY** color global shutter (STEVAL-66GYMAI1 on PCB4188D, 10-bit `1120×1360` `BA10`)
-  - *Single-camera or bring-your-own sensor:* Running only an IMX219 on CSI0 works out of the box (`setup-cameras.sh` enables both overlays harmlessly and the viewer serves whichever sensor probes). You can also feed any other raw Bayer CSI sensor or offline `.raw` buffer directly into `/dev/videoN` via V4L2 M2M (`tools/vpac_isp/vpac_m2m.py`).
+  - **CSI0:** Sony **IMX219** (Raspberry Pi Camera v2, 2-lane, 10-bit `1640×1232` `RG10`)
+  - **CSI1 *(optional)*:** Sony **IMX477** 12.3 MP (Arducam B0242/B0240 HQ Camera, 4-lane @ `1050 MHz` / `8.4 Gbps`, up to **59.4 fps** raw `4056×3040` and live 12.3 MP VPAC0 ISP with `4056×3040 ↔ 2028×1520` switching) **or** ST **VD66GY** color global shutter (STEVAL-66GYMAI1 on PCB4188D, 2-lane, 10-bit `1120×1360` `BA10`)
+  - *Single-camera or bring-your-own sensor:* Running only an IMX219 on CSI0 works out of the box (pass `--csi1 imx477` or `--csi1 vd66gy` to `install-beagle.sh` / `setup-cameras.sh`; the viewer serves whichever sensors probe). You can also feed any other raw Bayer CSI sensor or offline `.raw` buffer directly into `/dev/videoN` via V4L2 M2M (`tools/vpac_isp/vpac_m2m.py`).
 - **Host PC tools:** `gcc-arm-none-eabi` (or Zephyr SDK) to compile the ~32 KB R5F firmware ELF on Debian, or `podman`/`docker` for Yocto.
 - **Board prerequisites (Debian):** Official BeagleBoard Debian 13.8 (`v7.3-k3`) ships matching kernel headers (`/lib/modules/$(uname -r)/build`), `gcc`, `cpp`, `make`, and `curl`. Internet access is needed on first install so `setup-cameras.sh` can fetch mainline `vd56g3.c`.
 
@@ -31,7 +31,7 @@ Pick your Linux 7.3 OS path:
 | **Best for** | Fast setup, `apt`, on-board driver iteration | Minimal ~95 MiB reproducible `.wic.xz` appliance image |
 | **First-time build** | ~2 min (R5F ELF on PC + `.ko` on board) | **~3 hours, ~150 GB disk** (minutes with shared `DL_DIR`/`SSTATE_DIR`) |
 | **Login** | Non-root user (`sysconf.txt`); use `sudo` | Passwordless `root` SSH *(bench network only; set `passwd`)* |
-| **Pre-installed** | Installed persistently by `install-beagle.sh` | Overlays, `imx219` + `vd56g3`, R5F FW, drivers, OpenCV, `ai64-dual-cam-web` |
+| **Pre-installed** | Installed persistently by `install-beagle.sh` | Overlays, `imx219` + `imx477` + `vd56g3`, `cma=256M`, R5F FW, drivers, OpenCV, `ai64-dual-cam-web` |
 
 > **Rule of thumb:** Use **Debian + Option 1 (R5F)** to get live hardware ISP running in minutes without touching eMMC. Pick **Yocto** for a single-flash image, and **Option 2 (Pure Linux A72)** only if you must keep `mcu2_0` free for another real-time task.
 
@@ -60,7 +60,7 @@ cat /sys/devices/platform/ti-vpac-viss-r5f/stats
 ai64-dual-cam-web
 ```
 
-- Pass `--enable-web` to `install-beagle.sh` to auto-start `dual-cam-web.service` on boot. *(Kernel upgrades require re-running `install-beagle.sh` to rebuild `ti_vpac_viss_r5f.ko` and `vd56g3.ko` against the new kernel.)*
+- Pass `--csi1 imx477` *(default)* or `--csi1 vd66gy` to select the CSI1 sensor overlay/driver, and `--enable-web` to auto-start `dual-cam-web.service` on boot. *(Kernel upgrades require re-running `install-beagle.sh` to rebuild `ti_vpac_viss_r5f.ko` and out-of-tree camera modules against the new kernel.)*
 
 ### Yocto Poky 7.3 *(Single-Flash Image)*
 

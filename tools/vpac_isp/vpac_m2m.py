@@ -45,12 +45,12 @@ VPAC_CID_DPC_STRENGTH = VPAC_CID_BASE + 1    # 0..100 Defect Pixel (OTF DPC)
 VPAC_CID_LSC_STRENGTH = VPAC_CID_BASE + 2    # 0..100 Lens Shading (RAWFE LSC)
 VPAC_CID_GLBCE_STRENGTH = VPAC_CID_BASE + 3  # 0..100 Local WDR Contrast (GLBCE)
 VPAC_CID_CCM_ENABLE = VPAC_CID_BASE + 4      # 0..1   Color Correction Matrix
-VPAC_CID_LSC_TABLE = VPAC_CID_BASE + 5       # U8[3088] Custom 2D Flat-Field LSC
+VPAC_CID_LSC_TABLE = VPAC_CID_BASE + 5       # U8[14352] Custom 2D Flat-Field LSC
 VPAC_CID_H3A_STATS = VPAC_CID_BASE + 6       # U8[400]  Hardware H3A 8x6 AE/AWB stats
 
 VPAC_LSC_MAGIC = 0x4C534331
-VPAC_LSC_MAX_ENTRIES = 768
-VPAC_LSC_TABLE_BYTES = 16 + VPAC_LSC_MAX_ENTRIES * 4  # 3088 bytes
+VPAC_LSC_MAX_ENTRIES = 3584
+VPAC_LSC_TABLE_BYTES = 16 + VPAC_LSC_MAX_ENTRIES * 4  # 14352 bytes
 
 VPAC_H3A_MAGIC = 0x48334131
 VPAC_H3A_COLS = 8
@@ -742,7 +742,7 @@ def compute_flat_field_lsc(
 ) -> tuple[bytes, dict]:
     """Compute a 64x64 2D per-channel flat-field LSC table from a uniform Bayer frame.
 
-    Returns (table_bytes[3088], summary_dict).
+    Returns (table_bytes[14352], summary_dict).
     Each Bayer phase c0=(0,0), c1=(0,1), c2=(1,0), c3=(1,1) is calibrated
     independently in Q8+1 format (gain = 1 + v/256, v in 0..255), removing both
     radial luminance vignetting and radial/asymmetric color shading.

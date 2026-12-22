@@ -130,8 +130,15 @@
   bindSlider("csi0", "rgain-csi0", "val-rgain-csi0", "r_gain", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi0", "bgain-csi0", "val-bgain-csi0", "b_gain", (v) => v.toFixed(2), parseFloat);
 
-  // Track current CSI1 sensor driver so sliders & FPS readouts adapt cleanly
+  // Track current CSI1 sensor driver & timing so sliders & FPS readouts adapt cleanly
   let csi1Driver = "vd56g3";
+  let csi1Timing = { pixelRate: 160800000, lineLength: 1236, height: 1360 };
+
+  function formatImx477Gain(reg) {
+    const clamped = Math.max(0, Math.min(978, reg));
+    const gx = 1024 / (1024 - clamped);
+    return `${reg} (${gx.toFixed(2)}×)`;
+  }
 
   // Bind CSI1 (IMX477 or VD66GY)
   bindVpacDrawer("csi1");
@@ -153,7 +160,14 @@
     parseInt
   );
   bindSlider("csi1", "exp-csi1", "val-exp-csi1", "exposure", (v) => `${v}`, parseInt);
-  bindSlider("csi1", "gain-csi1", "val-gain-csi1", "analogue_gain", (v) => `${v}`, parseInt);
+  bindSlider(
+    "csi1",
+    "gain-csi1",
+    "val-gain-csi1",
+    "analogue_gain",
+    (v) => (csi1Driver === "imx477" ? formatImx477Gain(v) : `${v}`),
+    parseInt
+  );
   bindSlider("csi1", "dgain-csi1", "val-dgain-csi1", "digital_gain", (v) => `${(v / 256).toFixed(2)}×`, parseInt);
   bindSlider(
     "csi1",
@@ -161,13 +175,21 @@
     "val-vblank-csi1",
     "vblank",
     (v) => {
-      const nomFps = csi1Driver === "imx477"
-        ? 840000000 / (6000 * (1520 + v))
-        : 160800000 / (1236 * (1360 + v));
-      return `${v} (~${nomFps.toFixed(0)} fps)`;
+      const nomFps = csi1Timing.pixelRate / (csi1Timing.lineLength * (csi1Timing.height + v));
+      return `${v} (~${nomFps.toFixed(1)} fps)`;
     },
     parseInt
   );
+  const modeEl = document.getElementById("mode-csi1");
+  if (modeEl) {
+    modeEl.addEventListener("focus", () => activeInputs.add("mode-csi1"));
+    modeEl.addEventListener("blur", () => activeInputs.delete("mode-csi1"));
+    modeEl.addEventListener("change", () => {
+      const m = modeEl.value;
+      postControl("csi1", { sensor_mode: m });
+      showToast(`CSI1: Switching sensor mode -> ${m}`);
+    });
+  }
   const tpEl = document.getElementById("testpat-csi1");
   if (tpEl) {
     tpEl.addEventListener("focus", () => activeInputs.add("testpat-csi1"));
@@ -203,17 +225,17 @@
       const key = btn.dataset.vpacPreset;
       const preset = VPAC_PRESETS[key];
       if (!preset) return;
-      // Both IMX219 (CSI0) and VD66GY (CSI1) run in 10-bit with black_level=64;
-      // VD66GY has on-sensor Duster DPC, so use lighter VPAC OTF DPC on CSI1.
+      // Both IMX219, IMX477, and VD66GY run in 10-bit with black_level=64;
+      // VD66GY has on-sensor Duster DPC (15/30), IMX477 has on-sensor DPC (30/50).
       const black_level = 64;
-      const dpc_strength =
-        camId === "csi1"
-          ? key === "balanced"
-            ? 15
-            : key === "lowlight"
-              ? 30
-              : 0
-          : preset.dpc_strength;
+      let dpc_strength = preset.dpc_strength;
+      if (camId === "csi1") {
+        if (csi1Driver === "vd56g3") {
+          dpc_strength = key === "balanced" ? 15 : key === "lowlight" ? 30 : 0;
+        } else if (csi1Driver === "imx477") {
+          dpc_strength = key === "balanced" ? 30 : key === "lowlight" ? 50 : 0;
+        }
+      }
       postControl(camId, { ...preset, black_level, dpc_strength });
       showToast(`${camId.toUpperCase()}: Applied VPAC preset (${btn.textContent})`);
     });
@@ -327,10 +349,14 @@
     }
     document.getElementById(`expread-${camId}`).textContent = `${cam.controls.exposure}`;
     const dgain = cam.controls.digital_gain || 256;
+    const againText =
+      cam.driver === "imx477"
+        ? formatImx477Gain(cam.controls.analogue_gain)
+        : `${cam.controls.analogue_gain}`;
     document.getElementById(`gainread-${camId}`).textContent =
       camId === "csi1" && dgain > 256
-        ? `${cam.controls.analogue_gain} / ${(dgain / 256).toFixed(2)}×`
-        : `${cam.controls.analogue_gain}`;
+        ? `${againText} · ${(dgain / 256).toFixed(2)}×`
+        : againText;
 
     const aeEl = document.getElementById(`ae-${camId}`);
     const awbEl = document.getElementById(`awb-${camId}`);
@@ -404,14 +430,31 @@
       updateSliderValue("aetarget-csi0", "val-aetarget-csi0", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
     } else {
       const isImx477 = cam.driver === "imx477";
+      if (cam.pixel_rate && cam.line_length && cam.height) {
+        csi1Timing = {
+          pixelRate: cam.pixel_rate,
+          lineLength: cam.line_length,
+          height: cam.height,
+        };
+      }
       if (csi1Driver !== cam.driver) {
         csi1Driver = cam.driver || "vd56g3";
+        const imgEl = document.getElementById("img-csi1");
+        if (imgEl) imgEl.alt = `CSI1 ${cam.sensor || "Camera 1"} live camera feed`;
         const tpSel = document.getElementById("testpat-csi1");
         if (tpSel) {
           tpSel.innerHTML = isImx477
             ? '<option value="0">Disabled (Live Sensor)</option><option value="1">Color Bars</option><option value="2">Solid Color</option><option value="3">Grey Color Bars</option><option value="4">PN9</option>'
             : '<option value="0">Disabled (Live Sensor)</option><option value="1">Solid Color</option><option value="2">Vertical Color Bars</option><option value="3">Horizontal Gray Scale</option><option value="4">Vertical Gray Scale</option><option value="5">Diagonal Gray Scale</option><option value="6">Pseudo Random</option>';
         }
+      }
+      const wrapMode = document.getElementById("wrap-mode-csi1");
+      if (wrapMode) wrapMode.style.display = isImx477 ? "" : "none";
+      if (isImx477 && cam.sensor_mode) {
+        const modeSel = document.getElementById("mode-csi1");
+        const modeOut = document.getElementById("val-mode-csi1");
+        if (modeSel && !activeInputs.has("mode-csi1")) modeSel.value = cam.sensor_mode;
+        if (modeOut) modeOut.textContent = `${cam.width}×${cam.height}`;
       }
       const titleEl = document.getElementById("title-csi1");
       const subEl = document.getElementById("sub-csi1");
@@ -455,7 +498,7 @@
       }
       const vbInp = document.getElementById("vblank-csi1");
       if (vbInp && cam.controls.vblank_max) {
-        vbInp.min = String(cam.controls.vblank_min || 48);
+        vbInp.min = String(cam.controls.vblank_min || 64);
         vbInp.max = String(cam.controls.vblank_max);
       }
 
@@ -464,11 +507,9 @@
       updateSliderValue("dgain-csi1", "val-dgain-csi1", dg, `${(dg / 256).toFixed(2)}×`);
 
       setDisabled("vblank-csi1", "wrap-vblank-csi1", isImx477 && cam.controls.ae);
-      const vb = cam.controls.vblank || (isImx477 ? 813 : 808);
-      const nomFps = isImx477
-        ? 840000000 / (6000 * (1520 + vb))
-        : 160800000 / (1236 * (1360 + vb));
-      updateSliderValue("vblank-csi1", "val-vblank-csi1", vb, `${vb} (~${nomFps.toFixed(0)} fps)`);
+      const vb = cam.controls.vblank != null ? cam.controls.vblank : (isImx477 ? 64 : 808);
+      const nomFps = csi1Timing.pixelRate / (csi1Timing.lineLength * (csi1Timing.height + vb));
+      updateSliderValue("vblank-csi1", "val-vblank-csi1", vb, `${vb} (~${nomFps.toFixed(1)} fps)`);
 
       const tp = cam.controls.test_pattern || 0;
       const tpSel = document.getElementById("testpat-csi1");
@@ -478,7 +519,12 @@
     }
 
     updateSliderValue(`exp-${camId}`, `val-exp-${camId}`, cam.controls.exposure, `${cam.controls.exposure}`);
-    updateSliderValue(`gain-${camId}`, `val-gain-${camId}`, cam.controls.analogue_gain, `${cam.controls.analogue_gain}`);
+    updateSliderValue(
+      `gain-${camId}`,
+      `val-gain-${camId}`,
+      cam.controls.analogue_gain,
+      cam.driver === "imx477" ? formatImx477Gain(cam.controls.analogue_gain) : `${cam.controls.analogue_gain}`
+    );
     updateSliderValue(`gamma-${camId}`, `val-gamma-${camId}`, cam.controls.gamma, cam.controls.gamma.toFixed(2));
     updateSliderValue(`rgain-${camId}`, `val-rgain-${camId}`, cam.controls.r_gain, cam.controls.r_gain.toFixed(2));
     updateSliderValue(`bgain-${camId}`, `val-bgain-${camId}`, cam.controls.b_gain, cam.controls.b_gain.toFixed(2));

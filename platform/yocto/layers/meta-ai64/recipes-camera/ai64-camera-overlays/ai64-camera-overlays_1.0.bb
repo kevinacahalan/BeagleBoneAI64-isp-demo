@@ -1,5 +1,5 @@
 SUMMARY = "BeagleBone AI-64 dual CSI camera device-tree overlays"
-DESCRIPTION = "Compiles the CSI0 (Sony IMX219) and CSI1 (ST VD66GY) device-tree overlays for BeagleBone AI-64."
+DESCRIPTION = "Compiles the CSI0 (Sony IMX219) and CSI1 (4-lane Sony IMX477 and ST VD66GY) device-tree overlays for BeagleBone AI-64."
 LICENSE = "GPL-2.0-only"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171dd6425610833a22dbe6"
 

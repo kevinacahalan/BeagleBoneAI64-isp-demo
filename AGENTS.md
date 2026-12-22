@@ -16,10 +16,10 @@ For the full register-level walkthrough of the 8-stage VISS0 pipeline and J721E 
 | `0x0F080000` | 384 KiB | `VPAC0_VISS0` base | LSE (`+0x400`), GLBCE (`+0x3800`), CFA (`+0x8000`), FlexCC (`+0x10000`), RAWFE (`+0x20000`), H3A (`+0x20400`), LSC (`+0x28000`), NSF4V (`+0x40000`), EE (`+0x50000`) |
 | `0x0F1C0000` | 4 KiB | `VPAC0_MSC0` base | 5-tap 32-phase polyphase scaler (Core `+0x0`, LSE `+0x800`; `HTS PIPE1 / HWA4 / DMA32 / DMA304`) |
 | `0x0F300000` | 512 KiB | `VPAC0_DRU1` base | External UTC (`VPAC_TC1`; Type-9 3D TRs only `8, 9, 10, 11` — not Type 15; `vpac_viss_hw.h:61`) |
-| `0x4F00000000` (`0x00000000` local) | 512 KiB | `VPAC0_SL2` SRAM | VISS0 in 48-line ring (`+0x00000`, 192 KiB), H3A 8×6 (`+0x30000`, 8 KiB), MSC0 in 16-line (`+0x40000`), MSC0 out 8-line (`+0x50000`), VISS0 out0 16-line (`+0x60000`, 64 KiB), out1 16-line (`+0x70000`, 64 KiB) |
+| `0x4F00000000` (`0x00000000` local) | 512 KiB | `VPAC0_SL2` SRAM | VISS0 in (`+0x00000`, 376 KiB — 47 lines @ 4056 px 10-bit), VISS0 out0 (`+0x5E000`, 64 KiB), out1 (`+0x6E000`, 64 KiB), H3A 8×6 (`+0x7E000`, 8 KiB); MSC0 (sequential with VISS0) in (`+0x00000`, 64 KiB), out (`+0x10000`, 64 KiB) |
 | `0x30000000` | 256 MiB | NAVSS0 MMIO window | SProxy, UDMAP, RingAcc, Mailboxes (R5F MPU Region 4, Strongly-Ordered) |
 | `0x31F81000` | 512 B | `mailbox0_cluster1` (`NAVSS0_MBOX_0_CLUSTER_1`) | `5c00000.r5f` remoteproc mailbox: FIFO 1 RX (`+0x44`, status `+0xC4`), FIFO 0 TX (`+0x40`); handles `RP_MBOX_SHUTDOWN` (`0xFFFFFF14` → `0xFFFFFF15`) |
-| `0xA2000000` | 1 MiB | R5F SHM + UDMA rings | Stock `memory@a2000000`; Normal Non-Cacheable (MPU Region 1); IPC struct at `+0x0`, LSC table at `+VPAC_R5F_LSC_OFF` |
+| `0xA2000000` | 1 MiB | R5F SHM + UDMA rings | Stock `memory@a2000000`; Normal Non-Cacheable (MPU Region 1); IPC v3 struct at `+0x0`, LSC table at `+0x4000` (16 KiB, up to 3,584 entries), H3A buffer at `+0x8000` |
 | `0xA2100000` | 4 KiB | R5F resource table | `RSCTBL` in `linker.ld` (minimal `ver=1, num=0`, inside stock 15 MiB `memory@a2100000` carveout) |
 | `0xA2200000` | 2 MiB | R5F firmware DDR | `DDR` in `linker.ld`; Executable Normal WBWA (MPU Region 2; ARMv7-R defaults `0xA0000000..0xBFFFFFFF` to XN) |
 
@@ -51,6 +51,8 @@ External UTC PSI-L activation does **not** use `TISCI_MSG_RM_PSIL_PAIR` (returns
 | Vertical 1–3 px stair-step seam at `x=128` in MSC0 output | HTS producer `DEPTH` equaled SL2 ring line count, letting DMA32 wrap onto active 5-tap lines | Keep SL2 rings strictly larger than HTS depths: `VPAC_MSC_IN_LINES=16 / DEPTH=8`, `OUT_LINES=8 / DEPTH=4` (`drivers/vpac_viss/vpac_viss_hw.h`) |
 | Intermittent 1–2 px horizontal tear / stale-row band (`dy = -28`) on live VISS0 stream every few seconds | VISS0 `NSF4V` + `EE` vertical latency exceeded the 20-line HTS `DMA0` preload threshold (`VPAC_CBUF_IN_LINES=28 / THRESH=20 / DEPTH=28`), letting `LSE_IN0` underrun `DMA0` during DDR contention | Use 48-line VISS0 input SL2 ring with `THRESHOLD=32 / DEPTH=40` (and 16-line `OUT0/OUT1` rings with `DEPTH=8`) in `drivers/vpac_viss/vpac_viss_hw.{h,c}` |
 | `modprobe v4l2-mem2mem videobuf2-dma-contig` silently skips second module | `modprobe` treats arguments after the first as module parameters unless `-a` is passed | Use `modprobe -a v4l2-mem2mem videobuf2-dma-contig` |
+| 4-lane IMX477 at `750 MHz` (`1500 Mbps/lane`) has massive CSI ECC/CRC storms, or >525 MHz link produces 0 frames | (1) Hardcoded `IOP_SYSCK_DIV=2` (`0x030b`) overflows the 2.1 GHz IOP PLL VCO ceiling above `525 MHz`; (2) `1500 Mbps` sits right on the J721E `cdns_dphy_rx` Band 18/19 boundary; (3) `do_div()` truncates 64-bit link bandwidth divisors to `u32` | Select `IOP_SYSCK_DIV=1` for `>525 MHz` (`div64_u64` for line length) and use `1050 MHz` (Band 21, `2.1 Gbps/lane`, bit-exact 59.4 fps @ 12.3 MP) or `900 MHz` (Band 20) in `drivers/imx477/imx477.c` + `csi1-imx477.dtso` |
+| 4-lane IMX477 raw capture has 2–6 all-zero rows at bottom of frame | `vblank < 64` cuts off the last lines before sensor frame readout finishes | Keep `IMX477_VBLANK_MIN = 64` (`drivers/imx477/imx477.c`, `tools/dual_cam_web/{server,isp}.py`) |
 
 ---
 
@@ -58,7 +60,8 @@ External UTC PSI-L activation does **not** use `TISCI_MSG_RM_PSIL_PAIR` (returns
 
 | Component | Build Command | Verify / Check |
 | --- | --- | --- |
-| Dual CSI DT overlays | `make -C platform/beagle-linux/overlays clean all` | Produces `csi0-imx219.dtbo` + `csi1-vd66gy.dtbo` |
+| Dual CSI DT overlays | `make -C platform/beagle-linux/overlays clean all` | Produces `csi0-imx219.dtbo`, `csi1-imx477.dtbo`, `csi1-vd66gy.dtbo` |
+| 4-lane Sony IMX477 driver | `make -C drivers/imx477` (on board / `KDIR=...`) | `dmesg \| grep imx477` (`4-lane CSI-2, 1050 MHz link, IOP div=1 mpy=175`) |
 | Bare-metal R5F firmware (Option 1) | `make -C firmware/vpac_viss_r5f clean all` | Produces `j7-main-r5f0_0-fw` (~16.9 KB `.text`) |
 | Linux R5F M2M driver (Option 1) | `make -C drivers/vpac_viss_r5f` (on board / `KDIR=...`) | `cat /sys/devices/platform/ti-vpac-viss-r5f/stats` |
 | Linux A72 M2M driver (Option 2) | `make -C drivers/vpac_viss_linux` (on board / `KDIR=...`) | `cat /sys/devices/platform/ti-vpac-viss/stats` |

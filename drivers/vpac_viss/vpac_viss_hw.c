@@ -1000,7 +1000,7 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(hts, HTS_DMA0_HOP, (h << 1) | 1U);
 	viss_wr32(hts, HTS_DMA0_PROD0, 1U);
 	{
-		viss_u32 in_depth = (cbuf_in >= VPAC_CBUF_IN_DEPTH + 8U) ? VPAC_CBUF_IN_DEPTH :
+		viss_u32 in_depth = (cbuf_in >= VPAC_CBUF_IN_DEPTH + 4U) ? VPAC_CBUF_IN_DEPTH :
 				    ((cbuf_in > 4U) ? (cbuf_in - 4U) : (cbuf_in - 1U));
 		viss_u32 in_thresh = VPAC_CBUF_IN_THRESH;
 		viss_u32 in_post;

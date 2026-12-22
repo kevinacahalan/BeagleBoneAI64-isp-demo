@@ -118,12 +118,12 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define HTS_DMA304_C0        0x2354U
 
 /* SL2 circular line-buffer layout (within 512 KB VPAC0_SL2: 0x00000..0x80000)
- * 48 input lines (156 KB @ 1640px 10-bit) with HTS THRESHOLD=32 / DEPTH=40
- * gives both >=32-line preload headroom (exceeding the full RAWFE + NSF4V +
- * GLBCE + CFA + EE vertical pipeline latency so LSE_IN0 never underruns DMA0)
- * and an 8-line overrun guard band (DEPTH < CBUF_IN_LINES).
- * Similarly, 16-line output rings with DEPTH=8 keep an 8-line guard band for
- * DMA242/DMA243 drain. VPAC_SL2_H3A_OFF remains at 0x30000 for kernel ABI compat.
+ * VISS0 and MSC0 execute strictly sequentially on R5F, so MSC0 safely reuses
+ * 0x00000..0x20000 while keeping H3A untouched at the top 8 KB (0x7E000..0x80000).
+ * Giving VISS0 IN 376 KB (0x00000..0x5E000) fits 47 lines at full 12.3 MP
+ * (4056 px 10-bit, 8128 B/line) and 48 lines at <=2028 px, keeping HTS
+ * THRESHOLD=32 / DEPTH=40 with a 7..8-line overrun guard band at every width
+ * so LSE_IN0 never underruns DMA0 (zero horizontal tear even at 4056x3040).
  */
 #define VPAC_CBUF_IN_LINES   48U
 #define VPAC_CBUF_IN_DEPTH   40U
@@ -133,19 +133,19 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define VPAC_CBUF_UV_LINES   16U
 #define VPAC_CBUF_UV_DEPTH   8U
 #define VPAC_SL2_IN_OFF      0x00000U
-#define VPAC_SL2_IN_SIZE     0x30000U /* 192 KB VISS0 input ring (0x00000..0x30000) */
-#define VPAC_SL2_H3A_OFF     0x30000U
-#define VPAC_SL2_H3A_SIZE    0x02000U /* 8 KB linear H3A AE/AWB stats ring in SL2 */
+#define VPAC_SL2_IN_SIZE     0x5E000U /* 376 KB VISS0 input ring (0x00000..0x5E000) */
+#define VPAC_SL2_OUT0_OFF    0x5E000U /* 64 KB VISS0 YUYV/Y8 output ring (0x5E000..0x6E000) */
+#define VPAC_SL2_OUT0_SIZE   0x10000U
+#define VPAC_SL2_OUT1_OFF    0x6E000U /* 64 KB VISS0 NV16 UV8 output ring (0x6E000..0x7E000) */
+#define VPAC_SL2_OUT1_SIZE   0x10000U
+#define VPAC_SL2_H3A_OFF     0x7E000U /* 8 KB linear H3A AE/AWB stats ring (0x7E000..0x80000) */
+#define VPAC_SL2_H3A_SIZE    0x02000U
 #define VPAC_MSC_IN_LINES    16U
 #define VPAC_MSC_OUT_LINES   8U
 #define VPAC_MSC_IN_DEPTH    8U   /* Strictly < VPAC_MSC_IN_LINES: 8-line guard > 5-tap vertical kernel */
 #define VPAC_MSC_OUT_DEPTH   4U   /* Strictly < VPAC_MSC_OUT_LINES: 4-line guard for DMA304 drain */
-#define VPAC_SL2_MSC_IN_OFF  0x40000U
-#define VPAC_SL2_MSC_OUT_OFF 0x50000U
-#define VPAC_SL2_OUT0_OFF    0x60000U /* 64 KB VISS0 YUYV/Y8 output ring */
-#define VPAC_SL2_OUT0_SIZE   0x10000U
-#define VPAC_SL2_OUT1_OFF    0x70000U /* 64 KB VISS0 NV16 UV8 output ring */
-#define VPAC_SL2_OUT1_SIZE   0x10000U
+#define VPAC_SL2_MSC_IN_OFF  0x00000U /* 64 KB MSC0 input ring (16 lines @ <=4096 B/line) */
+#define VPAC_SL2_MSC_OUT_OFF 0x10000U /* 64 KB MSC0 output ring (8 lines @ <=4096 B/line) */
 
 /* Supported Bayer patterns */
 #define VPAC_BAYER_RGGB      0U
@@ -198,7 +198,7 @@ struct vpac_h3a_stats {
 
 /* Custom 2D Flat-Field LSC table (64x64 grid, up to 32x24 = 768 entries) */
 #define VPAC_LSC_MAGIC           0x4C534331U /* "LSC1" */
-#define VPAC_LSC_MAX_ENTRIES     768U
+#define VPAC_LSC_MAX_ENTRIES     3584U /* 64x64 grid up to 4096x3072 (65x49=3185 <= 3584) */
 
 struct vpac_lsc_table {
 	viss_u32 magic;    /* VPAC_LSC_MAGIC when valid; 0 to revert to radial */

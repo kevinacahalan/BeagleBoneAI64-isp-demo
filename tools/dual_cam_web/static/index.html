@@ -215,7 +215,7 @@
       </div>
 
       <div class="viewport-stage" id="stage-csi1">
-        <img id="img-csi1" src="/stream/csi1" alt="CSI1 ST VD66GY live camera feed" />
+        <img id="img-csi1" src="/stream/csi1" alt="CSI1 live camera feed" />
         <div class="stage-overlay-bar">
           <span class="stage-chip" id="chip-csi1">Starting stream…</span>
           <div class="stage-btns">
@@ -266,6 +266,14 @@
           </div>
 
           <div class="sliders-grid">
+            <label class="slider-ctrl select-ctrl" id="wrap-mode-csi1" style="display:none">
+              <span class="slider-head"><span>Sensor mode</span><output id="val-mode-csi1">4056×3040</output></span>
+              <select id="mode-csi1">
+                <option value="4056x3040">12.3 MP Full (4056×3040)</option>
+                <option value="2028x1520">2×2 Binned (2028×1520)</option>
+              </select>
+            </label>
+
             <label class="slider-ctrl" id="wrap-aetarget-csi1" style="display:none">
               <span class="slider-head"><span>Target brightness</span><output id="val-aetarget-csi1">0.24</output></span>
               <input type="range" id="aetarget-csi1" min="0.08" max="0.50" step="0.02" value="0.24" />

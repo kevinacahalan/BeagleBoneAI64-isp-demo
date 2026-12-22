@@ -10,6 +10,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
@@ -50,7 +51,7 @@ MODULE_PARM_DESC(dpc_enable, "Enable on-sensor DPC");
 
 /* V_TIMING internal */
 #define IMX477_REG_FRAME_LENGTH		CCI_REG16(0x0340)
-#define IMX477_VBLANK_MIN		48
+#define IMX477_VBLANK_MIN		64
 #define IMX477_FRAME_LENGTH_MAX		0xffdc
 
 /* H_TIMING internal */
@@ -90,6 +91,8 @@ MODULE_PARM_DESC(dpc_enable, "Enable on-sensor DPC");
 #define IMX477_REG_IOP_PREDIV		CCI_REG8(0x030d)
 #define IMX477_IOP_PREDIV		0x02
 #define IMX477_REG_IOP_MPY		CCI_REG16(0x030e)
+#define IMX477_IOP_VCO_MIN_HZ		840000000ULL
+#define IMX477_IOP_VCO_MAX_HZ		2100000000ULL
 
 /* Test Pattern Control */
 #define IMX477_REG_TEST_PATTERN		CCI_REG16(0x0600)
@@ -128,7 +131,9 @@ struct imx477_mode {
 	unsigned int height;
 	struct v4l2_rect crop;
 	unsigned int frm_length_default;
-	unsigned int min_line_length;
+	unsigned int min_line_length_10bit;
+	unsigned int min_line_length_12bit;
+	bool supports_12bit;
 	struct imx477_reg_list reg_list;
 };
 
@@ -807,8 +812,10 @@ static const struct imx477_mode supported_modes[] = {
 			.width = 4056,
 			.height = 3040,
 		},
-		.frm_length_default = 3500,
-		.min_line_length = 8000,
+		.frm_length_default = 3040 + IMX477_VBLANK_MIN,
+		.min_line_length_10bit = 4536,
+		.min_line_length_12bit = 6800,
+		.supports_12bit = true,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_4056x3040_regs),
 			.regs = mode_4056x3040_regs,
@@ -823,8 +830,10 @@ static const struct imx477_mode supported_modes[] = {
 			.width = 4056,
 			.height = 2160,
 		},
-		.frm_length_default = 2400,
-		.min_line_length = 8000,
+		.frm_length_default = 2160 + IMX477_VBLANK_MIN,
+		.min_line_length_10bit = 4536,
+		.min_line_length_12bit = 6800,
+		.supports_12bit = true,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_4056x2160_regs),
 			.regs = mode_4056x2160_regs,
@@ -840,7 +849,9 @@ static const struct imx477_mode supported_modes[] = {
 			.height = 3040,
 		},
 		.frm_length_default = 2333,
-		.min_line_length = 6000,
+		.min_line_length_10bit = 4536,
+		.min_line_length_12bit = 6000,
+		.supports_12bit = true,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_2028x1520_regs),
 			.regs = mode_2028x1520_regs,
@@ -856,7 +867,9 @@ static const struct imx477_mode supported_modes[] = {
 			.height = 2160,
 		},
 		.frm_length_default = 2333,
-		.min_line_length = 6000,
+		.min_line_length_10bit = 4536,
+		.min_line_length_12bit = 6000,
+		.supports_12bit = true,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_2028x1080_regs),
 			.regs = mode_2028x1080_regs,
@@ -872,7 +885,9 @@ static const struct imx477_mode supported_modes[] = {
 			.height = 1980,
 		},
 		.frm_length_default = 1050,
-		.min_line_length = 5932,
+		.min_line_length_10bit = 5932,
+		.min_line_length_12bit = 5932,
+		.supports_12bit = false,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_1332x990_regs),
 			.regs = mode_1332x990_regs,
@@ -954,9 +969,11 @@ struct imx477 {
 
 	unsigned int num_data_lanes;
 	s64 link_freq_value;
+	u8 iop_sysck_div;
 	u16 iop_pll_mpy;
 
 	const struct imx477_mode *mode;
+	const struct imx477_mode *last_streamed_mode;
 	u32 fmt_code;
 
 	bool common_regs_written;
@@ -1029,16 +1046,25 @@ static int imx477_set_frame_length(struct imx477 *imx477, unsigned int val)
 		val >>= 1;
 	}
 
+	/*
+	 * Latch FRAME_LENGTH, LONG_EXP_SHIFT, and shifted EXPOSURE atomically
+	 * so transitions across the long-exposure boundary and __v4l2_ctrl_handler_setup
+	 * (where EXPOSURE runs before VBLANK) always program consistent registers.
+	 */
+	cci_write(imx477->regmap, IMX477_REG_GROUP_HOLD, 1, &ret);
 	cci_write(imx477->regmap, IMX477_REG_FRAME_LENGTH, val, &ret);
 	cci_write(imx477->regmap, IMX477_LONG_EXP_SHIFT_REG,
 		  imx477->long_exp_shift, &ret);
+	cci_write(imx477->regmap, IMX477_REG_EXPOSURE,
+		  imx477->exposure->val >> imx477->long_exp_shift, &ret);
+	cci_write(imx477->regmap, IMX477_REG_GROUP_HOLD, 0, &ret);
 	return ret;
 }
 
 static void imx477_set_framing_limits(struct imx477 *imx477)
 {
 	const struct imx477_mode *mode = imx477->mode;
-	unsigned int hblank_min, vblank_def;
+	unsigned int hblank_min, vblank_def, mode_min_ll;
 	u64 line_length_min;
 	int bpp;
 
@@ -1057,16 +1083,15 @@ static void imx477_set_framing_limits(struct imx477 *imx477)
 	bpp = imx477_get_bpp(imx477->fmt_code);
 
 	/* Minimum line length based on MIPI CSI-2 link bandwidth across all lanes */
-	line_length_min = (u64)mode->width * bpp * IMX477_PIXEL_RATE;
-	do_div(line_length_min,
-	       (u64)imx477->link_freq_value * 2ULL * imx477->num_data_lanes);
-	line_length_min += 500;
+	line_length_min = div64_u64((u64)mode->width * bpp * IMX477_PIXEL_RATE,
+				    (u64)imx477->link_freq_value * 2ULL *
+				    imx477->num_data_lanes) + 500;
 
-	/* Respect sensor ADC line-time floor */
-	if (line_length_min < mode->min_line_length)
-		line_length_min = mode->min_line_length;
-	if (bpp == 12 && line_length_min < 1332 + 4600)
-		line_length_min = 1332 + 4600;
+	/* Respect sensor ADC line-time floor for the selected bit depth */
+	mode_min_ll = (bpp == 12) ? mode->min_line_length_12bit :
+				    mode->min_line_length_10bit;
+	if (line_length_min < mode_min_ll)
+		line_length_min = mode_min_ll;
 
 	hblank_min = (unsigned int)line_length_min - mode->width;
 	__v4l2_ctrl_modify_range(imx477->hblank, hblank_min,
@@ -1164,18 +1189,27 @@ static int imx477_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
 	struct imx477 *imx477 = to_imx477(sd);
-
-	if (fse->index >= ARRAY_SIZE(supported_modes))
-		return -EINVAL;
+	unsigned int i, match = 0;
+	int bpp;
 
 	if (fse->code != imx477_get_format_code(imx477, fse->code))
 		return -EINVAL;
 
-	fse->min_width = supported_modes[fse->index].width;
-	fse->max_width = fse->min_width;
-	fse->min_height = supported_modes[fse->index].height;
-	fse->max_height = fse->min_height;
-	return 0;
+	bpp = imx477_get_bpp(fse->code);
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		if (bpp == 12 && !supported_modes[i].supports_12bit)
+			continue;
+		if (match == fse->index) {
+			fse->min_width = supported_modes[i].width;
+			fse->max_width = fse->min_width;
+			fse->min_height = supported_modes[i].height;
+			fse->max_height = fse->min_height;
+			return 0;
+		}
+		match++;
+	}
+
+	return -EINVAL;
 }
 
 static int imx477_get_pad_format(struct v4l2_subdev *sd,
@@ -1186,8 +1220,8 @@ static int imx477_get_pad_format(struct v4l2_subdev *sd,
 	struct v4l2_mbus_framefmt *framefmt;
 
 	framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
-	framefmt->code = imx477_get_format_code(imx477, framefmt->code);
 	fmt->format = *framefmt;
+	fmt->format.code = imx477_get_format_code(imx477, framefmt->code);
 	return 0;
 }
 
@@ -1199,6 +1233,7 @@ static int imx477_set_pad_format(struct v4l2_subdev *sd,
 	struct v4l2_mbus_framefmt *framefmt;
 	struct v4l2_rect *crop;
 	const struct imx477_mode *mode;
+	u32 code = imx477_get_format_code(imx477, fmt->format.code);
 
 	mode = v4l2_find_nearest_size(supported_modes,
 				      ARRAY_SIZE(supported_modes),
@@ -1206,7 +1241,11 @@ static int imx477_set_pad_format(struct v4l2_subdev *sd,
 				      fmt->format.width,
 				      fmt->format.height);
 
-	imx477_fill_pad_format(imx477, mode, fmt->format.code, &fmt->format);
+	/* 1332x990 uses 10-bit-only readout timing; fall back to 10-bit if 12-bit asked */
+	if (imx477_get_bpp(code) == 12 && !mode->supports_12bit)
+		code = imx477_get_format_code(imx477, MEDIA_BUS_FMT_SRGGB10_1X10);
+
+	imx477_fill_pad_format(imx477, mode, code, &fmt->format);
 
 	framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
 	*framefmt = fmt->format;
@@ -1279,7 +1318,12 @@ static int imx477_enable_streams(struct v4l2_subdev *sd,
 	if (ret < 0)
 		return ret;
 
-	if (!imx477->common_regs_written) {
+	/*
+	 * Re-apply common registers on power-up or whenever switching modes
+	 * (e.g. leaving 1332x990 which overrides several common registers).
+	 */
+	if (!imx477->common_regs_written ||
+	    imx477->last_streamed_mode != imx477->mode) {
 		ret = cci_multi_reg_write(imx477->regmap, mode_common_regs,
 					  ARRAY_SIZE(mode_common_regs), NULL);
 
@@ -1288,7 +1332,9 @@ static int imx477_enable_streams(struct v4l2_subdev *sd,
 			cci_multi_reg_write(imx477->regmap, extra_regs->regs,
 					    extra_regs->num_of_regs, &ret);
 
-		/* Program link-frequency PLL multiplier */
+		/* Program link-frequency IOP PLL divider and multiplier */
+		cci_write(imx477->regmap, IMX477_REG_IOP_SYSCK_DIV,
+			  imx477->iop_sysck_div, &ret);
 		cci_write(imx477->regmap, IMX477_REG_IOP_MPY,
 			  imx477->iop_pll_mpy, &ret);
 
@@ -1301,8 +1347,8 @@ static int imx477_enable_streams(struct v4l2_subdev *sd,
 		cci_write(imx477->regmap, IMX477_REG_REQ_LINK_BIT_RATE,
 			  bit_rate_mbps << 16, &ret);
 
-		/* Use automatic D-PHY timings if not at 450 MHz */
-		if (imx477->link_freq_value != 450000000LL)
+		/* Use automatic D-PHY timings when not at default 450 MHz */
+		if (imx477->link_freq_value != IMX477_DEFAULT_LINK_FREQ)
 			cci_write(imx477->regmap, IMX477_REG_DPHY_CTRL,
 				  IMX477_DPHY_CTRL_AUTO, &ret);
 
@@ -1353,6 +1399,7 @@ static int imx477_enable_streams(struct v4l2_subdev *sd,
 		goto err_rpm_put;
 	}
 
+	imx477->last_streamed_mode = imx477->mode;
 	__v4l2_ctrl_grab(imx477->vflip, true);
 	__v4l2_ctrl_grab(imx477->hflip, true);
 	return 0;
@@ -1420,6 +1467,7 @@ static int imx477_power_off(struct device *dev)
 	regulator_bulk_disable(IMX477_NUM_SUPPLIES, imx477->supplies);
 
 	imx477->common_regs_written = false;
+	imx477->last_streamed_mode = NULL;
 	return 0;
 }
 
@@ -1439,8 +1487,11 @@ static int imx477_identify_module(struct imx477 *imx477, u32 expected_id)
 				     "chip id mismatch: expected 0x%04x, got 0x%04llx\n",
 				     expected_id, val);
 
-	dev_info(imx477->dev, "Detected Sony IMX%04llx (%u-lane CSI-2, %lld MHz link)\n",
-		 val, imx477->num_data_lanes, imx477->link_freq_value / 1000000LL);
+	dev_info(imx477->dev,
+		 "Detected Sony IMX%04llx (%u-lane CSI-2, %lld MHz link, IOP div=%u mpy=%u)\n",
+		 val, imx477->num_data_lanes,
+		 imx477->link_freq_value / 1000000LL,
+		 imx477->iop_sysck_div, imx477->iop_pll_mpy);
 	return 0;
 }
 
@@ -1545,7 +1596,9 @@ static int imx477_init_controls(struct imx477 *imx477)
 		goto err_free;
 
 	imx477->sd.ctrl_handler = ctrl_hdlr;
+	mutex_lock(ctrl_hdlr->lock);
 	imx477_set_framing_limits(imx477);
+	mutex_unlock(ctrl_hdlr->lock);
 	return 0;
 
 err_free:
@@ -1553,22 +1606,36 @@ err_free:
 	return ret;
 }
 
-static int imx477_check_link_freq(u64 link_frequency, u16 *mpy_out)
+static int imx477_check_link_freq(u64 link_frequency, u8 *sysck_div_out,
+				  u16 *mpy_out)
 {
-	u64 mpy = link_frequency * 2ULL * IMX477_IOP_SYSCK_DIV * IMX477_IOP_PREDIV;
-	u64 tmp;
+	static const u8 sysck_divs[] = { 2, 1 };
+	unsigned int i;
 
-	do_div(mpy, IMX477_XCLK_FREQ);
+	for (i = 0; i < ARRAY_SIZE(sysck_divs); i++) {
+		u8 div = sysck_divs[i];
+		u64 vco = link_frequency * 2ULL * div;
+		u64 mpy, tmp;
 
-	tmp = mpy * (IMX477_XCLK_FREQ / IMX477_IOP_PREDIV);
-	do_div(tmp, IMX477_IOP_SYSCK_DIV * 2ULL);
+		if (vco < IMX477_IOP_VCO_MIN_HZ || vco > IMX477_IOP_VCO_MAX_HZ)
+			continue;
 
-	if (tmp != link_frequency)
-		return -EINVAL;
+		mpy = vco * IMX477_IOP_PREDIV;
+		do_div(mpy, IMX477_XCLK_FREQ);
 
-	if (mpy_out)
-		*mpy_out = (u16)mpy;
-	return 0;
+		tmp = mpy * (IMX477_XCLK_FREQ / IMX477_IOP_PREDIV);
+		do_div(tmp, div * 2ULL);
+
+		if (tmp == link_frequency) {
+			if (sysck_div_out)
+				*sysck_div_out = div;
+			if (mpy_out)
+				*mpy_out = (u16)mpy;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
 }
 
 static int imx477_check_hwcfg(struct device *dev, struct imx477 *imx477)
@@ -1606,6 +1673,7 @@ static int imx477_check_hwcfg(struct device *dev, struct imx477 *imx477)
 
 	for (i = 0; i < ep_cfg.nr_of_link_frequencies; i++) {
 		if (!imx477_check_link_freq(ep_cfg.link_frequencies[i],
+					    &imx477->iop_sysck_div,
 					    &imx477->iop_pll_mpy)) {
 			imx477->link_freq_value = ep_cfg.link_frequencies[i];
 			break;
@@ -1698,7 +1766,7 @@ static int imx477_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
 
 	imx477->reset_gpio = devm_gpiod_get_optional(dev, "reset",
-						     GPIOD_OUT_HIGH);
+						     GPIOD_OUT_LOW);
 	if (IS_ERR(imx477->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(imx477->reset_gpio),
 				     "failed to get reset gpio\n");
@@ -1749,6 +1817,8 @@ static int imx477_probe(struct i2c_client *client)
 
 err_subdev_cleanup:
 	v4l2_subdev_cleanup(&imx477->sd);
+	pm_runtime_dont_use_autosuspend(dev);
+	pm_runtime_put_noidle(dev);
 	pm_runtime_disable(dev);
 	pm_runtime_set_suspended(dev);
 err_media_entity:
@@ -1769,6 +1839,7 @@ static void imx477_remove(struct i2c_client *client)
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(sd->ctrl_handler);
 
+	pm_runtime_dont_use_autosuspend(&client->dev);
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		imx477_power_off(&client->dev);
