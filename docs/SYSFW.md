@@ -78,11 +78,11 @@ sudo depmod -a
 printf '%s\n' v4l2-mem2mem videobuf2-dma-contig ti_vpac_viss | sudo tee /etc/modules-load.d/ti-vpac-viss.conf
 sudo modprobe -a v4l2-mem2mem videobuf2-dma-contig ti_vpac_viss
 
-# 4. Verify registration
+# 4. Verify registration (both VISS0 ISP and MSC0 Scaler on UTC1 ch 48..52)
 cat /sys/devices/platform/ti-vpac-viss/stats
-# Expected: frames_ok=0 frames_err=0 last_hw_us=0 avg_hw_us=0
-dmesg | grep 'UTC1 ch 48,49'
-# Expected: ... Pure Linux A72 VPAC0/VISS0 V4L2 M2M ISP registered at /dev/videoN (UTC1 ch 48,49)
+# Expected: frames_ok=0 frames_err=0 ... utc=[48,49,50] msc_ok=0 msc_err=0 ... msc_utc=[51,52]
+dmesg | grep 'UTC1 ch 48..52'
+# Expected: ... Pure Linux A72 VPAC0 VISS0 (/dev/videoN) + MSC0 (/dev/videoM) registered (UTC1 ch 48..52)
 ```
 
 ### On Yocto Poky 7.3 (`ai64-camera-image`)
@@ -107,11 +107,11 @@ printf '%s\n' v4l2-mem2mem videobuf2-dma-contig ti_vpac_viss > /etc/modules-load
 sync && umount /mnt/emmc_boot
 reboot
 
-# 4. After reboot: verify Option 2 auto-loaded
+# 4. After reboot: verify Option 2 auto-loaded (VISS0 + MSC0, R5F completely offline)
 cat /sys/devices/platform/ti-vpac-viss/stats
-# Expected: frames_ok=0 frames_err=0 last_hw_us=0 avg_hw_us=0
-dmesg | grep 'UTC1 ch 48,49'
-# Expected: ... Pure Linux A72 VPAC0/VISS0 V4L2 M2M ISP registered at /dev/videoN (UTC1 ch 48,49)
+# Expected: frames_ok=0 frames_err=0 ... utc=[48,49,50] msc_ok=0 msc_err=0 ... msc_utc=[51,52]
+dmesg | grep 'UTC1 ch 48..52'
+# Expected: ... Pure Linux A72 VPAC0 VISS0 (/dev/videoN) + MSC0 (/dev/videoM) registered (UTC1 ch 48..52)
 ```
 
 *(To switch back to Option 1 later, remove `/etc/modules-load.d/ti-vpac-viss.conf`, move `/lib/firmware/j7-main-r5f0_0-fw.disabled` back to `/lib/firmware/j7-main-r5f0_0-fw`, and re-enable `vpac-viss-r5f.service`.)*

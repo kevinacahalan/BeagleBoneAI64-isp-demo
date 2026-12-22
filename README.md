@@ -1,6 +1,6 @@
 # BeagleBone AI-64 Hardware ISP Demo (TI VPAC0)
 
-Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) on the **BeagleBone AI-64 (TDA4VM / J721E)** through standard Linux V4L2 M2M (`/dev/videoN`) — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72) across BeagleBoard Debian 13.8 (`v7.3-k3`) and Yocto Poky 7.3. Dual MIPI CSI-2 camera overlays (Sony IMX219, 4-lane 12.3 MP Sony IMX477, and ST VD66GY) and a browser tuning UI are included as a working end-to-end demo; the V4L2 M2M ISP itself is sensor-agnostic and accepts any raw Bayer (`RG10`/`RG12`/`BA10`/`GRBG`) stream or buffer up to `4056×3040` (12.3 MP).
+Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) and **VXE384MP2** hardware H.264 encoder on the **BeagleBone AI-64 (TDA4VM / J721E)** through standard Linux V4L2 M2M (`/dev/videoN`) — with **zero OpenVX, zero TIOVX, zero FreeRTOS, and zero Vision Apps**. One shared OS-independent register engine powers two driver paths (bare-metal R5F on stock `sysfw.itb`, or pure Linux A72 with concurrent VISS0+MSC0) across BeagleBoard Debian 13.8 (`v7.3-k3`) and Yocto Poky 7.3. Dual MIPI CSI-2 camera overlays (Sony IMX219, 4-lane 12.3 MP Sony IMX477, and ST VD66GY), a zero-copy C recorder (`ai64-capture`), and a browser tuning + H.264 recording UI are included as a working end-to-end demo; the V4L2 M2M ISP itself is sensor-agnostic and accepts any raw Bayer (`RG10`/`RG12`/`BA10`/`GRBG`) stream or buffer up to `4056×3040` (12.3 MP).
 
 **[Get it running](#quick-start)** · **[Benchmarks](#live-silicon-performance)** · **[Option 1 vs. Option 2](#driver-architecture-option-1-vs-option-2)** · **[Use as a reference](#reference--repository-map)**
 
@@ -98,7 +98,11 @@ See [`docs/OS_SETUP.md`](docs/OS_SETUP.md) for manual flashing, cache reuse, and
   <img alt="Live BeagleBone AI-64 Silicon Benchmark: VPAC0/VISS0 Hardware ISP vs Cortex-A72 Software ISP" src="docs/assets/isp-bench-dark.svg">
 </picture>
 
-- **Hardware ISP vs. live FPS:** VISS0 executes 7 pixel stages by default (OTF DPC, 2D LSC, WB2, NSF4V, 6×6 FlexCFA, FlexCC 3×3 CCM + 513-pt LUT, 5×5 EE; plus optional GLBCE WDR at +15 µs for all 8 stages) and H3A 8×6 AE/AWB stats in **3.24 ms** silicon time. Live browser FPS is limited by sensor timing, exposure, and JPEG encoding — not VISS0.
+- **Hardware ISP vs. live FPS:** VISS0 executes 7 pixel stages by default (OTF DPC, 2D LSC, WB2, NSF4V, 6×6 FlexCFA, FlexCC 3×3 CCM + 513-pt LUT, 5×5 EE; plus optional GLBCE WDR at +15 µs for all 8 stages) and H3A 8×6 AE/AWB stats in **3.24 ms** silicon time (`1640×1232`). VISS0 (`PIPE0`) and MSC0 (`PIPE1`) use disjoint SL2 SRAM regions and execute **concurrently** on both Option 1 (R5F) and Option 2 (Pure Linux A72).
+- **Zero-copy local recording (`ai64-capture`, Pure Linux A72 + VXE384MP2 on Linux 7.3.5, 4-lane IMX477 @ 1050 MHz, 0 drops / 0 errors):**
+  - **4K UHD YUV (VPAC0 VISS0 / VISS0‖MSC0):** `4056×2288` `NV16` @ **51.43 fps** (`14.58 ms` HW); `4056×2288 → 3840×2160` `NV12` @ **39.66 fps** (`14.58 ms` VISS0 ‖ `21.69 ms` MSC0 w/ 2× UV stride-doubling, bit-exact chroma `UV row_diff=0.0000`); `4056×3040` 12.3 MP `NV16` @ **38.87 fps**.
+  - **1080p YUV (VPAC0 VISS0 / VISS0‖MSC0):** `2028×1128` `NV16` @ **203.80 fps** (`3.67 ms` HW); `2028×1128 → 1920×1080` `NV12` @ **123.21 fps** (`5.45 ms` MSC0).
+  - **Hardware H.264 (VXE384MP2 `vxe-enc.ko`):** `2028×1128 → 1920×1080` @ **58.19 fps** (zero-copy DMABUF, exact `1920×1080`); 4K-oversampled `4056×2288 → 1920×1080` @ **43.71 fps**; max-res 3.1 MP `4056×3040 → 2048×1536` @ **32.52 fps**; simultaneous dual-camera web H.264 recording on Pipe 0 + Pipe 1 (`csi0` `29.6 fps` + `csi1` `24.1 fps`) with live dual-cam MJPEG (`30.1 + 24.0 fps`) unaffected. *(J721E's VXE384MP2 silicon caps at `2048×2048` max for H.264 encode — VXD384 is 4K60 decode; for full 4K UHD recording on J721E, use `ai64-capture --mode nv16` / `--mode nv12`.)*
 - **Full-res BGR throughput:** On Yocto 6.18 with cacheable `V4L2_MEMORY_FLAG_NON_COHERENT` capture buffers, `1640×1232 → BGR8` runs in **9.96 ms (100.3 FPS)** — **8.7× faster** than single-threaded OpenCV/NumPy software ISP (`86.91 ms`, `cv2.setNumThreads(1)`) in the same run.
 
 Deep dives: [`docs/VPAC_ISP_COMPARISON.md`](docs/VPAC_ISP_COMPARISON.md) (3-way benchmarks, reproduction commands, 13 V4L2 controls, silicon register quirks) · [`docs/CAMERAS.md`](docs/CAMERAS.md) (CSI0/CSI1 bring-up) · [`docs/OS_SETUP.md`](docs/OS_SETUP.md) (Debian vs. Yocto).
@@ -112,10 +116,11 @@ Both options compile the same OS-independent hardware engine (`drivers/vpac_viss
 | | **Option 1 *(Recommended)*: Bare-Metal R5F (`mcu2_0`)** | **Option 2 *(Advanced)*: Pure Linux A72** |
 | --- | --- | --- |
 | **Stock unmodified `sysfw.itb`?** | **Yes** (survives eMMC/U-Boot upgrades) | **No** — requires patching eMMC `sysfw.itb` |
-| **Hardware blocks exposed** | **VISS0 + H3A + MSC0** (2 V4L2 M2M devices) | **VISS0 + H3A** (1 V4L2 M2M device) |
+| **Hardware blocks exposed** | **VISS0 + H3A + MSC0** (concurrent, 2 V4L2 M2M devices) | **VISS0 + H3A + MSC0** (concurrent, 2 V4L2 M2M devices, `UTC1 ch 48..52`) |
 | **Debian zero-copy VISS0 (`1640×1232`)** | `3.40 ms` (`3.18 ms` silicon, `+0.17 ms` IPC) | `3.25 ms` (`3.20 ms` silicon) |
-| **Verified soak maturity** | **6.1M+ live dual-cam frames** (`0` errors) | 101 benchmark frames (`0` errors) |
-| **When to pick it** | Default for daily use, MSC0 scaling, zero bootloader edits | Only when `mcu2_0` must remain free for another workload |
+| **Linux 7.3 concurrent 4K `NV16` / `NV12`** | `51.16` / `39.6+ fps` | `51.43` / **`39.66 fps`** (`203.8 fps` 1080p NV16) |
+| **Verified soak maturity** | **6.1M+ live dual-cam frames** (`0` errors) | **6,300+ live VISS0+MSC0+VXE384 frames** (`0` errors, `5c00000.r5f` offline) |
+| **When to pick it** | Default for daily use, zero bootloader edits | When `mcu2_0` must stay free for another real-time workload (0 R5F firmware) |
 
 ```mermaid
 flowchart TB
@@ -128,7 +133,7 @@ flowchart TB
   end
 
   subgraph Opt2["Option 2 (Advanced · Patched eMMC sysfw.itb)"]
-    K2["drivers/vpac_viss_linux<br/>ti_vpac_viss.ko<br/>Direct A72 TISCI · UTC1 ch 48..49"]
+    K2["drivers/vpac_viss_linux<br/>ti_vpac_viss.ko<br/>Direct A72 TISCI · UTC1 ch 48..52"]
   end
 
   ENG["Shared OS-Independent HW Engine<br/>drivers/vpac_viss/vpac_viss_hw.{h,c}"]
@@ -165,10 +170,10 @@ Handing this repo to an AI coding agent? Point it at [`AGENTS.md`](AGENTS.md) fi
 | **Shared VPAC0/VISS0 + H3A + MSC0 + DRU1 register engine** | [`drivers/vpac_viss/`](drivers/vpac_viss/) |
 | **Option 1 bare-metal R5F firmware & Linux V4L2 M2M frontend** | [`firmware/vpac_viss_r5f/`](firmware/vpac_viss_r5f/), [`drivers/vpac_viss_r5f/`](drivers/vpac_viss_r5f/) |
 | **Option 2 pure Linux A72 driver & `sysfw.itb` patcher** | [`drivers/vpac_viss_linux/`](drivers/vpac_viss_linux/), [`docs/SYSFW.md`](docs/SYSFW.md) |
-| **Dual CSI overlays (IMX219 + VD66GY), pinmux & polarity notes** | [`platform/beagle-linux/`](platform/beagle-linux/), [`docs/CAMERAS.md`](docs/CAMERAS.md) |
-| **Yocto Poky 7.3 image (`kas` + `meta-ai64` camera recipes)** | [`platform/yocto/`](platform/yocto/), [`docs/OS_SETUP.md`](docs/OS_SETUP.md) |
-| **Python V4L2 M2M client, 3-way benchmark & chart generator** | [`tools/vpac_isp/`](tools/vpac_isp/), [`tools/gen_charts.py`](tools/gen_charts.py) |
-| **Live web viewer, multi-stream CSI2RX capture & LSC calibration** | [`tools/dual_cam_web/`](tools/dual_cam_web/) |
+| **Dual CSI & VXE384 overlays (`imx219`, `imx477`, `vd66gy`, `vxe384`)** | [`platform/beagle-linux/`](platform/beagle-linux/), [`docs/CAMERAS.md`](docs/CAMERAS.md) |
+| **Yocto Poky 7.3 image (`kas` + `meta-ai64` camera & `ti-vxe-enc` recipes)** | [`platform/yocto/`](platform/yocto/), [`docs/OS_SETUP.md`](docs/OS_SETUP.md) |
+| **Zero-copy C recorder (`ai64-capture`), Python V4L2 M2M client & benchmarks** | [`tools/vpac_isp/`](tools/vpac_isp/), [`tools/gen_charts.py`](tools/gen_charts.py) |
+| **Live web viewer (concurrent VPAC0 + NEON JPEG + VXE384 H.264 recording)** | [`tools/dual_cam_web/`](tools/dual_cam_web/) |
 
 *Bench automation tip:* For hands-free driver/firmware iteration, add a **USB power relay** (recovers kernel hangs or bad boot edits), an **SD-MUX / SDWire3** (switches microSD between PC and board for unattended reflashing), and a **3.3 V UART on `ttyS2`** (captures SPL `sysfw.itb` and early overlay logs); `local-info/` is git-ignored for local bench scripts and board IPs.
 

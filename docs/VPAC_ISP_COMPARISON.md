@@ -15,14 +15,30 @@ This document compares two custom open-source hardware ISP implementations built
   - Exposes standard V4L2 M2M `/dev/videoN` devices for **both VISS0** (`RG10/BA10/GRBG → YUYV/UYVY/NV16`) and **MSC0** (`NV16/NV12/GREY` hardware polyphase scaler) with `MMAP` & zero-copy `DMABUF`.
 - **Option 2 *(Advanced)* — Pure Linux A72 V4L2 M2M Driver (`drivers/vpac_viss_linux/ti_vpac_viss.ko`)**
   - **Zero R5F firmware, zero remoteproc, zero RPMSG, zero OpenVX/TIOVX.**
-  - Drives `VPAC0/VISS0`, `VPAC_HTS`, and `VPAC0_DRU1` (`VPAC_TC1` External UTC ch `48..49`) directly from ARM Cortex-A72.
+  - Drives `VPAC0/VISS0` (`RG10/RG12/BA10/GRBG → YUYV/UYVY/NV16`), `H3A`, and **concurrent `VPAC0/MSC0`** (`NV16/NV12/GREY` hardware polyphase scaler) directly from ARM Cortex-A72 via `VPAC_HTS` (`PIPE0` ‖ `PIPE1`) and `VPAC0_DRU1` (`VPAC_TC1` External UTC ch `48..52`).
   - Requires a 16-channel `rm-cfg.bin` patch in **`sysfw.itb` on eMMC (`/dev/mmcblk0p1`)** (`tools/vpac_isp/patch_sysfw_rm.py`) because stock TI `sysfw.itb` assigns all 64 `VPAC_TC1` External UTC channels (`204..267`) to `MAIN_0_R5_0` (`host 35`) and `0` to Linux A72 (`host 12`).
 
 Both hardware options produce **100% bit-for-bit SHA256 identical** full-resolution `1640×1232` images (`39744fb91eda270e31c512109454f344c05ba2be2c4d1706b2bf31609a982576`), run the VISS0 silicon in **~3.18–3.20 ms (~310 FPS)** at **~3% A72 CPU**, and deliver full-resolution **6×6 FlexCFA demosaicing + RAWFE black-level/WB + calibrated 3×3 IMX219 D65 CCM + 513-entry hardware sRGB gamma LUT + hardware YUYV/NV16 packing**.
 
 **Recommendation:**
-- Use **Option 1 (Bare-Metal R5F `mcu2_0`)** for production/daily use on BeagleBone AI-64: identical silicon speed (`+0.17 ms` / `174 µs` RPC overhead), identical pixel output, zero `sysfw.itb` modification, survives firmware updates, includes MSC0 hardware scaling, and is only ~32 KB of auditable C/ASM (`~16.9 KB` `.text`).
-- Use **Option 2 (Pure Linux A72)** when you want zero coprocessor involvement or want to leave `mcu2_0` completely free for another real-time workload and don't mind maintaining a patched `sysfw.itb` on eMMC.
+- Use **Option 1 (Bare-Metal R5F `mcu2_0`)** for zero-bootloader-edit daily use on BeagleBone AI-64: identical silicon speed (`+0.15–0.17 ms` RPC overhead), identical pixel output, zero `sysfw.itb` modification, survives firmware updates, exposes concurrent VISS0+H3A+MSC0, and is only ~32 KB of auditable C/ASM (`~16.9 KB` `.text`).
+- Use **Option 2 (Pure Linux A72)** when you want zero coprocessor involvement (`5c00000.r5f` completely `offline` for other real-time workloads) — it now exposes full concurrent **VISS0 + H3A + MSC0** (`UTC1 ch 48..52`) and matches or slightly edges Option 1 across 4K/1080p YUV and VXE384MP2 H.264 pipelines.
+
+### Linux 7.3.5 Concurrent `VISS0 || MSC0` + VXE384MP2 H.264 Benchmarks (4-Lane IMX477 @ 1050 MHz)
+
+Measured on live BeagleBone AI-64 silicon (`linux-ti-staging 7.3.5`, zero-copy `DMABUF` via `ai64-capture`, `0` frame drops / `0` CSI or VPAC errors across every run):
+
+| Pipeline (`ai64-capture` / `dual_cam_web`) | Option 1 (R5F `mcu2_0`) | Option 2 (Pure Linux A72, `5c00000.r5f` offline) | Silicon Times (`VISS0` / `MSC0`) |
+|---|---|---|---|
+| `4056×2288` 4K `NV16` (VISS0 direct) | `51.16 fps` | **`51.43 fps`** | `14.58 ms` / — |
+| `4056×2288 → 3840×2160` 4K `NV12` (VISS0 ‖ MSC0 w/ 2× UV) | `39.6+ fps` | **`39.66 fps`** *(bit-exact CB `UV row_diff=0.0000`)* | `14.58 ms` / `21.69 ms` |
+| `4056×3040` 12.3 MP `NV16` (VISS0 direct) | `38.70 fps` | **`38.87 fps`** | `19.30 ms` / — |
+| `2028×1128` 1080p `NV16` (VISS0 direct) | `199.39 fps` | **`203.80 fps`** | `3.67 ms` / — |
+| `2028×1128 → 1920×1080` `NV12` (VISS0 ‖ MSC0) | `122.81 fps` | **`123.21 fps`** *(MSC0 `5.45 ms` w/ 2× UV)* | `3.69 ms` / `5.45 ms` |
+| `2028×1128 → 1920×1080` **VXE384 H.264** (exact 1080p) | — | **`58.19 fps`** (`240/240`, valid Annex-B) | `3.69 ms` / `5.45 ms` |
+| `4056×2288 → 1920×1080` **VXE384 H.264** (4K-oversampled) | — | **`43.71 fps`** (`120/120`, `12.75 Mbps`) | `14.58 ms` / `21.61 ms` |
+| `4056×3040 → 2048×1536` **VXE384 H.264** (max 3.1 MP) | — | **`32.52 fps`** (`90/90`, `13.14 Mbps`) | `19.32 ms` / `28.70 ms` |
+| Dual-cam live MJPEG (`csi0` 1640×1232 + `csi1` 4056×3040) | `30.0 + 24.0 fps` | **`30.1 + 24.0 fps`** (`+ 29.6 / 24.1 fps` concurrent dual-pipe H.264) | `3.48–19.3 ms` / `4.8–28.7 ms` |
 
 ---
 

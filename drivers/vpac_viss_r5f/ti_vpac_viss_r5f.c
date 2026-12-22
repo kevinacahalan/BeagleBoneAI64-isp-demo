@@ -56,9 +56,12 @@ struct vpac_r5f_dev {
 	struct work_struct msc_job_work;
 
 	struct mutex rpc_lock;
+	struct mutex msc_rpc_lock;
 	struct workqueue_struct *wq;
+	struct workqueue_struct *msc_wq;
 
 	u32 seq;
+	u32 msc_seq;
 	u32 lsc_gen_seq;
 	u32 shm_lsc_gen;
 	u32 utc_in_ch, utc_out_ch, cq_in_ring, cq_out_ring;
@@ -126,7 +129,6 @@ static struct vpac_r5f_dev *g_r5f_dev;
 static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
 			u64 src_pa, u64 dst_pa,
 			const struct vpac_viss_params *p,
-			const struct vpac_msc_params *m,
 			u32 *out_hw_us, u32 *out_status,
 			u32 *out_r0, u32 *out_r1)
 {
@@ -136,8 +138,6 @@ static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
 
 	if (p)
 		memcpy_toio(&shm->params, p, sizeof(*p));
-	if (m)
-		memcpy_toio(&shm->msc_params, m, sizeof(*m));
 	writeq(src_pa, &shm->src_pa);
 	writeq(dst_pa, &shm->dst_pa);
 	writel(cmd, &shm->cmd);
@@ -147,7 +147,7 @@ static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
 	writel(seq, &shm->cmd_seq);
 	wmb();
 
-	for (i = 0; i < 2500; i++) {
+	for (i = 0; i < 6000; i++) {
 		if (readl(&shm->ack_seq) == seq) {
 			rmb();
 			if (out_hw_us)  *out_hw_us  = readl(&shm->hw_us);
@@ -156,7 +156,40 @@ static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
 			if (out_r1)     *out_r1     = readl(&shm->resp_out);
 			return 0;
 		}
-		usleep_range(80, 150);
+		usleep_range(25, 50);
+	}
+	return -ETIMEDOUT;
+}
+
+static int r5f_send_msc(struct vpac_r5f_dev *dev,
+			u64 src_pa, u64 dst_pa,
+			const struct vpac_msc_params *m,
+			u32 *out_hw_us, u32 *out_status,
+			u32 *out_r0, u32 *out_r1)
+{
+	struct vpac_r5f_shm __iomem *shm = (struct vpac_r5f_shm __iomem *)dev->shm_io;
+	u32 seq;
+	int i;
+
+	memcpy_toio(&shm->msc_params, m, sizeof(*m));
+	writeq(src_pa, &shm->msc_src_pa);
+	writeq(dst_pa, &shm->msc_dst_pa);
+	wmb();
+
+	seq = ++dev->msc_seq;
+	writel(seq, &shm->msc_cmd_seq);
+	wmb();
+
+	for (i = 0; i < 6000; i++) {
+		if (readl(&shm->msc_ack_seq) == seq) {
+			rmb();
+			if (out_hw_us)  *out_hw_us  = readl(&shm->msc_hw_us);
+			if (out_status) *out_status = readl(&shm->msc_status);
+			if (out_r0)     *out_r0     = readl(&shm->msc_resp_in);
+			if (out_r1)     *out_r1     = readl(&shm->msc_resp_out);
+			return 0;
+		}
+		usleep_range(25, 50);
 	}
 	return -ETIMEDOUT;
 }
@@ -230,7 +263,7 @@ static void vpac_r5f_job_work(struct work_struct *work)
 	}
 	t0 = ktime_get();
 	ret = r5f_send_cmd(dev, VPAC_R5F_CMD_FRAME, (u64)src_pa, (u64)dst_pa,
-			   &p, NULL, &hw_us, &st, &r0, &r1);
+			   &p, &hw_us, &st, &r0, &r1);
 	t1 = ktime_get();
 
 	if (ret == 0 && st == 0) {
@@ -768,9 +801,9 @@ static void vpac_msc_job_work(struct work_struct *work)
 	else
 		m.fmt = VPAC_MSC_FMT_GREY;
 
-	mutex_lock(&dev->rpc_lock);
-	ret = r5f_send_cmd(dev, VPAC_R5F_CMD_MSC, (u64)src_pa, (u64)dst_pa,
-			   NULL, &m, &hw_us, &st, &r0, &r1);
+	mutex_lock(&dev->msc_rpc_lock);
+	ret = r5f_send_msc(dev, (u64)src_pa, (u64)dst_pa,
+			   &m, &hw_us, &st, &r0, &r1);
 	if (ret == 0 && st == 0) {
 		dev->last_msc_us = hw_us;
 		dev->total_msc_us += hw_us;
@@ -783,7 +816,7 @@ static void vpac_msc_job_work(struct work_struct *work)
 				    m.in_width, m.in_height, m.out_width, m.out_height,
 				    ret, st, r0, r1);
 	}
-	mutex_unlock(&dev->rpc_lock);
+	mutex_unlock(&dev->msc_rpc_lock);
 
 	dst_vb->vb2_buf.timestamp = src_vb->vb2_buf.timestamp;
 	dst_vb->timecode = src_vb->timecode;
@@ -799,7 +832,7 @@ static void vpac_msc_device_run(void *priv)
 {
 	struct vpac_msc_ctx *ctx = priv;
 
-	queue_work(ctx->dev->wq, &ctx->dev->msc_job_work);
+	queue_work(ctx->dev->msc_wq, &ctx->dev->msc_job_work);
 }
 
 static const struct v4l2_m2m_ops vpac_msc_m2m_ops = {
@@ -813,6 +846,16 @@ static int msc_vb2_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	struct vpac_msc_ctx *ctx = vb2_get_drv_priv(vq);
 	unsigned int size = V4L2_TYPE_IS_OUTPUT(vq->type) ?
 			    ctx->in_sizeimage : ctx->out_sizeimage;
+
+	/* Pad exported NV12 capture DMABUF backing size to VXE384's 64x16 MB alignment
+	 * (e.g. 1920x1080 -> 1920*1088*3/2) while keeping bytesused = w*h*3/2.
+	 */
+	if (!V4L2_TYPE_IS_OUTPUT(vq->type) && ctx->out_fourcc == V4L2_PIX_FMT_NV12) {
+		unsigned int vxe_min =
+			(ALIGN(ctx->out_width, 64U) * ALIGN(ctx->out_height, 16U) * 3U) / 2U;
+		if (size < vxe_min)
+			size = vxe_min;
+	}
 
 	if (*nplanes)
 		return sizes[0] < size ? -EINVAL : 0;
@@ -1111,6 +1154,7 @@ static int __init ti_vpac_viss_r5f_init(void)
 	mutex_init(&dev->lock);
 	mutex_init(&dev->msc_lock);
 	mutex_init(&dev->rpc_lock);
+	mutex_init(&dev->msc_rpc_lock);
 	INIT_WORK(&dev->job_work, vpac_r5f_job_work);
 	INIT_WORK(&dev->msc_job_work, vpac_msc_job_work);
 
@@ -1144,15 +1188,18 @@ static int __init ti_vpac_viss_r5f_init(void)
 		}
 		msleep(10);
 	}
-	if (magic != VPAC_R5F_MAGIC || state != VPAC_R5F_STATE_READY) {
+	if (magic != VPAC_R5F_MAGIC || state != VPAC_R5F_STATE_READY ||
+	    readl(&shm->version) != VPAC_R5F_VERSION) {
 		dev_err(&dev->pdev->dev,
-			"R5F firmware not ready (magic=0x%x state=%u step=%u err=%d)\n",
-			magic, state, readl(&shm->init_step), (s32)readl(&shm->init_err));
+			"R5F firmware not ready (magic=0x%x ver=%u exp=%u state=%u step=%u err=%d)\n",
+			magic, readl(&shm->version), VPAC_R5F_VERSION,
+			state, readl(&shm->init_step), (s32)readl(&shm->init_err));
 		ret = -ENODEV;
 		goto err_shm;
 	}
 
 	dev->seq            = readl(&shm->ack_seq);
+	dev->msc_seq        = readl(&shm->msc_ack_seq);
 	dev->utc_in_ch      = readl(&shm->utc_in_ch);
 	dev->utc_out_ch     = readl(&shm->utc_out_ch);
 	dev->cq_in_ring     = readl(&shm->cq_in_ring);
@@ -1160,10 +1207,15 @@ static int __init ti_vpac_viss_r5f_init(void)
 	dev->utc_msc_in_ch  = readl(&shm->utc_msc_in_ch);
 	dev->utc_msc_out_ch = readl(&shm->utc_msc_out_ch);
 
-	dev->wq = alloc_workqueue("vpac_r5f_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
+	dev->wq = alloc_workqueue("vpac_r5f_viss_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
 	if (!dev->wq) {
 		ret = -ENOMEM;
 		goto err_shm;
+	}
+	dev->msc_wq = alloc_workqueue("vpac_r5f_msc_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
+	if (!dev->msc_wq) {
+		ret = -ENOMEM;
+		goto err_wq;
 	}
 
 	strscpy(dev->v4l2_dev.name, DRV_NAME, sizeof(dev->v4l2_dev.name));
@@ -1231,6 +1283,8 @@ err_m2m:
 err_v4l2:
 	v4l2_device_unregister(&dev->v4l2_dev);
 err_wq:
+	if (dev->msc_wq)
+		destroy_workqueue(dev->msc_wq);
 	destroy_workqueue(dev->wq);
 err_shm:
 	if (dev->sl2_h3a_io)
@@ -1256,6 +1310,8 @@ static void __exit ti_vpac_viss_r5f_exit(void)
 	v4l2_m2m_release(dev->m2m_dev);
 	v4l2_device_unregister(&dev->v4l2_dev);
 	flush_workqueue(dev->wq);
+	flush_workqueue(dev->msc_wq);
+	destroy_workqueue(dev->msc_wq);
 	destroy_workqueue(dev->wq);
 
 	/* Leave R5F firmware idle and ready so modprobe can re-attach without

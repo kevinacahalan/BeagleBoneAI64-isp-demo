@@ -14,6 +14,7 @@ SRC_URI = " \
     file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi0-imx219.dtso;subdir=src \
     file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi1-vd66gy.dtso;subdir=src \
     file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi1-imx477.dtso;subdir=src \
+    file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-vxe384.dtso;subdir=src \
 "
 
 S = "${UNPACKDIR}/src"
@@ -24,6 +25,7 @@ OVERLAYS = " \
     k3-j721e-beagleboneai64-csi0-imx219.dtbo \
     k3-j721e-beagleboneai64-csi1-vd66gy.dtbo \
     k3-j721e-beagleboneai64-csi1-imx477.dtbo \
+    k3-j721e-beagleboneai64-vxe384.dtbo \
 "
 
 do_configure[noexec] = "1"

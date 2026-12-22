@@ -464,13 +464,15 @@ class Imx477SoftwareAE:
         self,
         target_luma: float = 0.24,
         height: int = 3040,
-        line_length: int = 4556,
+        line_length: int = 4460,
         min_fps: float = 24.0,
+        fast_fps: bool = False,
     ):
         self.target_luma = target_luma
         self.height = height
         self.line_length = line_length
         self.min_fps = min_fps
+        self.fast_fps = fast_fps
         self.vblank_fast = self.VBLANK_MIN
         self.exp_fast = 3066
         self.vblank_floor = 2626
@@ -534,7 +536,29 @@ class Imx477SoftwareAE:
         self.ev = float(np.clip(self.ev * step_factor, 10.0, max_ev))
 
         dgain = 256
-        if self.ev <= float(self.exp_fast):
+        if self.fast_fps:
+            # High-FPS priority: hold minimum vblank (full 60..351 fps sensor rate)
+            # and ramp analog gain 1x..22.26x FIRST before ever slowing frame rate.
+            if self.ev <= float(self.exp_fast):
+                exp = max(4, int(round(self.ev)))
+                vblank = self.vblank_fast
+                again = 0
+            elif self.ev <= float(self.exp_fast) * 22.26:
+                exp = self.exp_fast
+                vblank = self.vblank_fast
+                again = self.gain_to_reg(self.ev / float(self.exp_fast))
+            elif self.ev <= float(self.exp_floor) * 22.26:
+                exp = min(self.exp_floor, int(round(self.ev / 22.26)))
+                vblank = max(self.vblank_fast, exp - self.height + self.EXPOSURE_OFFSET)
+                again = 978
+            else:
+                exp = self.exp_floor
+                vblank = self.vblank_floor
+                again = 978
+                dgain = int(
+                    np.clip(round(256.0 * (self.ev / (float(self.exp_floor) * 22.26))), 256, 1024)
+                )
+        elif self.ev <= float(self.exp_fast):
             exp = max(4, int(round(self.ev)))
             vblank = self.vblank_fast
             again = 0

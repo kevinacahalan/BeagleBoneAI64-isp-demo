@@ -46,6 +46,7 @@
         <div class="stage-overlay-bar">
           <span class="stage-chip" id="chip-csi0">Starting stream…</span>
           <div class="stage-btns">
+            <button type="button" class="ghost-btn" id="rec-csi0" data-rec="csi0" style="display:none">Rec H.264</button>
             <button type="button" class="ghost-btn" data-snap="csi0">Save PNG</button>
             <button type="button" class="ghost-btn" data-fullscreen="stage-csi0">Fullscreen</button>
           </div>
@@ -84,6 +85,10 @@
             <label class="toggle">
               <input type="checkbox" id="flipv-csi0" />
               <span>Flip V</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="pause-csi0" />
+              <span>Pause</span>
             </label>
             <button type="button" class="reset-btn" data-reset="csi0">Reset</button>
           </div>
@@ -219,6 +224,7 @@
         <div class="stage-overlay-bar">
           <span class="stage-chip" id="chip-csi1">Starting stream…</span>
           <div class="stage-btns">
+            <button type="button" class="ghost-btn" id="rec-csi1" data-rec="csi1" style="display:none">Rec H.264</button>
             <button type="button" class="ghost-btn" data-snap="csi1">Save PNG</button>
             <button type="button" class="ghost-btn" data-fullscreen="stage-csi1">Fullscreen</button>
           </div>
@@ -246,6 +252,10 @@
               <input type="checkbox" id="ae-csi1" checked />
               <span id="aelabel-csi1">Auto exposure</span>
             </label>
+            <label class="toggle" id="wrap-fastfps-csi1" style="display:none">
+              <input type="checkbox" id="fastfps-csi1" />
+              <span>High-FPS AE</span>
+            </label>
             <label class="toggle" id="wrap-aelock-csi1">
               <input type="checkbox" id="aelock-csi1" />
               <span>Lock AE</span>
@@ -261,6 +271,10 @@
             <label class="toggle">
               <input type="checkbox" id="flipv-csi1" />
               <span>Flip V</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="pause-csi1" />
+              <span>Pause</span>
             </label>
             <button type="button" class="reset-btn" data-reset="csi1">Reset</button>
           </div>

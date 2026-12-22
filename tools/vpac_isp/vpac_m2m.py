@@ -20,13 +20,21 @@ from typing import Optional, Tuple
 # V4L2 constants (Linux aarch64 ABI)
 V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
+V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
+V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 10
 V4L2_MEMORY_MMAP = 1
 V4L2_MEMORY_DMABUF = 4
 V4L2_MEMORY_FLAG_NON_COHERENT = 1
 V4L2_FIELD_NONE = 1
 
+V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
 V4L2_CAP_VIDEO_M2M = 0x00008000
 V4L2_CAP_DEVICE_CAPS = 0x80000000
+
+V4L2_CID_MPEG_BASE = 0x00990900
+V4L2_CID_MPEG_VIDEO_GOP_SIZE = V4L2_CID_MPEG_BASE + 203
+V4L2_CID_MPEG_VIDEO_BITRATE = V4L2_CID_MPEG_BASE + 207
+V4L2_CID_MPEG_VIDEO_H264_I_PERIOD = V4L2_CID_MPEG_BASE + 358
 
 V4L2_CID_BASE = 0x00980900
 V4L2_CID_BRIGHTNESS = V4L2_CID_BASE + 0
@@ -109,9 +117,37 @@ class v4l2_pix_format(ctypes.Structure):
     ]
 
 
+class v4l2_plane_pix_format(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("sizeimage", ctypes.c_uint32),
+        ("bytesperline", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint16 * 6),
+    ]
+
+
+class v4l2_pix_format_mplane(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("pixelformat", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("colorspace", ctypes.c_uint32),
+        ("plane_fmt", v4l2_plane_pix_format * 8),
+        ("num_planes", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("ycbcr_enc", ctypes.c_uint8),
+        ("quantization", ctypes.c_uint8),
+        ("xfer_func", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 7),
+    ]
+
+
 class _fmt_union(ctypes.Union):
     _fields_ = [
         ("pix", v4l2_pix_format),
+        ("pix_mp", v4l2_pix_format_mplane),
         ("raw_data", ctypes.c_uint8 * 200),
     ]
 
@@ -151,10 +187,29 @@ class v4l2_timecode(ctypes.Structure):
     ]
 
 
+class _plane_m(ctypes.Union):
+    _fields_ = [
+        ("mem_offset", ctypes.c_uint32),
+        ("userptr", ctypes.c_ulong),
+        ("fd", ctypes.c_int32),
+    ]
+
+
+class v4l2_plane(ctypes.Structure):
+    _fields_ = [
+        ("bytesused", ctypes.c_uint32),
+        ("length", ctypes.c_uint32),
+        ("m", _plane_m),
+        ("data_offset", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 11),
+    ]
+
+
 class _buf_m(ctypes.Union):
     _fields_ = [
         ("offset", ctypes.c_uint32),
         ("userptr", ctypes.c_ulong),
+        ("planes", ctypes.POINTER(v4l2_plane)),
         ("fd", ctypes.c_int32),
     ]
 
@@ -266,6 +321,28 @@ def find_vpac_msc_device() -> Optional[Tuple[str, str, str]]:
     return find_vpac_m2m_device(driver_prefix="ti-vpac-msc")
 
 
+def find_vxe_enc_device(driver_prefix: str = "vxe-enc") -> Optional[Tuple[str, str, str]]:
+    """Return (dev_path, driver, card) for the TI J721E VXE384 H.264 encoder node."""
+    for path in sorted(glob.glob("/dev/video*")):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            cap = v4l2_capability()
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
+            caps = cap.device_caps if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) else cap.capabilities
+            drv = cap.driver.decode("ascii", errors="ignore")
+            card = cap.card.decode("ascii", errors="ignore")
+            if (caps & V4L2_CAP_VIDEO_M2M_MPLANE) and drv.startswith(driver_prefix):
+                return (path, drv, card)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return None
+
+
 class VpacVissM2M:
     """Zero-extra-dependency V4L2 M2M wrapper for hardware VPAC0/VISS0 ISP."""
 
@@ -279,6 +356,7 @@ class VpacVissM2M:
         dmabuf_in: bool = False,
         dmabuf_count: int = 4,
         export_cap_dmabuf: bool = False,
+        cap_count: int = 1,
     ):
         if dev_path is None:
             found = find_vpac_m2m_device()
@@ -294,6 +372,8 @@ class VpacVissM2M:
         self.in_fourcc = in_fourcc
         self.out_fourcc = out_fourcc
         self.dmabuf_in = dmabuf_in
+        self.cap_count = max(1, int(cap_count))
+        self.cap_dmabuf_fds: list[int] = []
         self.cap_dmabuf_fd: int = -1
         self.fd = os.open(dev_path, os.O_RDWR)
 
@@ -315,17 +395,21 @@ class VpacVissM2M:
                 raise RuntimeError("REQBUFS DMABUF failed on OUTPUT queue")
             self._out_mm = None
         else:
-            self._out_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_OUTPUT)
-        self._cap_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+            self._out_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_OUTPUT, 1)[0]
+        self._cap_mms = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_CAPTURE, self.cap_count)
+        self._cap_mm = self._cap_mms[0]
+        self.cap_count = len(self._cap_mms)
 
         if export_cap_dmabuf:
-            eb = v4l2_exportbuffer()
-            eb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
-            eb.index = 0
-            eb.plane = 0
-            eb.flags = os.O_CLOEXEC | os.O_RDWR
-            fcntl.ioctl(self.fd, VIDIOC_EXPBUF, eb)
-            self.cap_dmabuf_fd = int(eb.fd)
+            for idx in range(self.cap_count):
+                eb = v4l2_exportbuffer()
+                eb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+                eb.index = idx
+                eb.plane = 0
+                eb.flags = os.O_CLOEXEC | os.O_RDWR
+                fcntl.ioctl(self.fd, VIDIOC_EXPBUF, eb)
+                self.cap_dmabuf_fds.append(int(eb.fd))
+            self.cap_dmabuf_fd = self.cap_dmabuf_fds[0]
 
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
@@ -340,15 +424,18 @@ class VpacVissM2M:
         fmt.fmt.pix.pixelformat = _fourcc(fourcc)
         fmt.fmt.pix.field = V4L2_FIELD_NONE
         fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt)
+        if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE:
+            actual = struct.pack("<I", fmt.fmt.pix.pixelformat).decode("ascii", errors="ignore")
+            self.out_fourcc = actual
         return fmt.fmt.pix.sizeimage
 
-    def _alloc_and_map(self, buf_type: int) -> mmap.mmap:
+    def _alloc_and_map(self, buf_type: int, count: int = 1) -> list[mmap.mmap]:
         req = v4l2_requestbuffers()
-        req.count = 1
+        req.count = count
         req.type = buf_type
         req.memory = V4L2_MEMORY_MMAP
         if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE:
-            # Request cacheable (non-coherent) DMA buffer so A72 NEON reads YUYV
+            # Request cacheable (non-coherent) DMA buffer so A72 NEON reads YUV
             # at full L1/L2 cache speed (~15x faster than uncached coherent mmap).
             req.flags = V4L2_MEMORY_FLAG_NON_COHERENT
         try:
@@ -359,18 +446,23 @@ class VpacVissM2M:
         if req.count < 1:
             raise RuntimeError(f"REQBUFS failed for type {buf_type}")
 
-        buf = v4l2_buffer()
-        buf.type = buf_type
-        buf.memory = V4L2_MEMORY_MMAP
-        buf.index = 0
-        fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, buf)
-        return mmap.mmap(
-            self.fd,
-            buf.length,
-            mmap.MAP_SHARED,
-            mmap.PROT_READ | mmap.PROT_WRITE,
-            offset=buf.m.offset,
-        )
+        mms: list[mmap.mmap] = []
+        for idx in range(int(req.count)):
+            buf = v4l2_buffer()
+            buf.type = buf_type
+            buf.memory = V4L2_MEMORY_MMAP
+            buf.index = idx
+            fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, buf)
+            mms.append(
+                mmap.mmap(
+                    self.fd,
+                    buf.length,
+                    mmap.MAP_SHARED,
+                    mmap.PROT_READ | mmap.PROT_WRITE,
+                    offset=buf.m.offset,
+                )
+            )
+        return mms
 
     def set_ctrl(self, cid: int, val: int, force: bool = False) -> None:
         ival = int(val)
@@ -469,8 +561,10 @@ class VpacVissM2M:
         self.set_ctrl(VPAC_CID_GLBCE_STRENGTH, max(0, min(100, int(glbce_strength))))
         self.set_ctrl(VPAC_CID_CCM_ENABLE, 1 if ccm else 0)
 
-    def process_dmabuf(self, dmabuf_fd: int, buf_index: int = 0, timeout_s: float = 1.0) -> mmap.mmap:
-        """Zero-copy input via DMABUF fd; returns mapped capture buffer (YUYV)."""
+    def process_dmabuf(
+        self, dmabuf_fd: int, buf_index: int = 0, timeout_s: float = 1.0, cap_index: int = 0
+    ) -> mmap.mmap:
+        """Zero-copy input via DMABUF fd; returns mapped capture buffer."""
         obuf = v4l2_buffer()
         obuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
         obuf.memory = V4L2_MEMORY_DMABUF
@@ -482,7 +576,7 @@ class VpacVissM2M:
         cbuf = v4l2_buffer()
         cbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
         cbuf.memory = V4L2_MEMORY_MMAP
-        cbuf.index = 0
+        cbuf.index = cap_index
 
         fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_QBUF, obuf)
@@ -493,7 +587,7 @@ class VpacVissM2M:
 
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
-        return self._cap_mm
+        return self._cap_mms[cap_index]
 
     def process_raw(self, raw_bytes: bytes, timeout_s: float = 1.0) -> bytes:
         self._out_mm.seek(0)
@@ -531,14 +625,18 @@ class VpacVissM2M:
             except OSError:
                 pass
             self._streaming = False
-        for attr in ("_out_mm", "_cap_mm"):
-            mm = getattr(self, attr, None)
-            if mm is not None:
-                mm.close()
-                setattr(self, attr, None)
-        if getattr(self, "cap_dmabuf_fd", -1) >= 0:
-            os.close(self.cap_dmabuf_fd)
-            self.cap_dmabuf_fd = -1
+        if getattr(self, "_out_mm", None) is not None:
+            self._out_mm.close()
+            self._out_mm = None
+        for mm in getattr(self, "_cap_mms", []):
+            mm.close()
+        self._cap_mms = []
+        self._cap_mm = None
+        for fd_i in getattr(self, "cap_dmabuf_fds", []):
+            if fd_i >= 0:
+                os.close(fd_i)
+        self.cap_dmabuf_fds = []
+        self.cap_dmabuf_fd = -1
         if getattr(self, "fd", -1) >= 0:
             os.close(self.fd)
             self.fd = -1
@@ -568,6 +666,9 @@ class VpacMscM2M:
         in_fourcc: Optional[str] = None,
         out_fourcc: Optional[str] = None,
         dmabuf_in: bool = True,
+        dmabuf_count: int = 2,
+        cap_count: int = 1,
+        export_cap_dmabuf: bool = False,
     ):
         if dev_path is None:
             found = find_vpac_msc_device()
@@ -586,6 +687,9 @@ class VpacMscM2M:
         self.out_fourcc = out_fourcc or fourcc
         self.fourcc = self.out_fourcc
         self.dmabuf_in = dmabuf_in
+        self.cap_count = max(1, int(cap_count))
+        self.cap_dmabuf_fds: list[int] = []
+        self.cap_dmabuf_fd: int = -1
         self.fd = os.open(dev_path, os.O_RDWR)
 
         cap = v4l2_capability()
@@ -598,7 +702,7 @@ class VpacMscM2M:
 
         if dmabuf_in:
             req = v4l2_requestbuffers()
-            req.count = 1
+            req.count = max(1, int(dmabuf_count))
             req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
             req.memory = V4L2_MEMORY_DMABUF
             fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
@@ -606,8 +710,21 @@ class VpacMscM2M:
                 raise RuntimeError("MSC REQBUFS DMABUF failed on OUTPUT queue")
             self._out_mm = None
         else:
-            self._out_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_OUTPUT)
-        self._cap_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+            self._out_mm = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_OUTPUT, 1)[0]
+        self._cap_mms = self._alloc_and_map(V4L2_BUF_TYPE_VIDEO_CAPTURE, self.cap_count)
+        self._cap_mm = self._cap_mms[0]
+        self.cap_count = len(self._cap_mms)
+
+        if export_cap_dmabuf:
+            for idx in range(self.cap_count):
+                eb = v4l2_exportbuffer()
+                eb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+                eb.index = idx
+                eb.plane = 0
+                eb.flags = os.O_CLOEXEC | os.O_RDWR
+                fcntl.ioctl(self.fd, VIDIOC_EXPBUF, eb)
+                self.cap_dmabuf_fds.append(int(eb.fd))
+            self.cap_dmabuf_fd = self.cap_dmabuf_fds[0]
 
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT))
         fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE))
@@ -626,9 +743,9 @@ class VpacMscM2M:
             self.out_height = int(fmt.fmt.pix.height)
         return int(fmt.fmt.pix.sizeimage)
 
-    def _alloc_and_map(self, buf_type: int) -> mmap.mmap:
+    def _alloc_and_map(self, buf_type: int, count: int = 1) -> list[mmap.mmap]:
         req = v4l2_requestbuffers()
-        req.count = 1
+        req.count = count
         req.type = buf_type
         req.memory = V4L2_MEMORY_MMAP
         if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE:
@@ -641,25 +758,32 @@ class VpacMscM2M:
         if req.count < 1:
             raise RuntimeError(f"MSC REQBUFS failed for type {buf_type}")
 
-        buf = v4l2_buffer()
-        buf.type = buf_type
-        buf.memory = V4L2_MEMORY_MMAP
-        buf.index = 0
-        fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, buf)
-        return mmap.mmap(
-            self.fd,
-            buf.length,
-            mmap.MAP_SHARED,
-            mmap.PROT_READ | mmap.PROT_WRITE,
-            offset=buf.m.offset,
-        )
+        mms: list[mmap.mmap] = []
+        for idx in range(int(req.count)):
+            buf = v4l2_buffer()
+            buf.type = buf_type
+            buf.memory = V4L2_MEMORY_MMAP
+            buf.index = idx
+            fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, buf)
+            mms.append(
+                mmap.mmap(
+                    self.fd,
+                    buf.length,
+                    mmap.MAP_SHARED,
+                    mmap.PROT_READ | mmap.PROT_WRITE,
+                    offset=buf.m.offset,
+                )
+            )
+        return mms
 
-    def scale_dmabuf(self, dmabuf_fd: int, timeout_s: float = 1.0) -> mmap.mmap:
+    def scale_dmabuf(
+        self, dmabuf_fd: int, timeout_s: float = 1.0, in_index: int = 0, cap_index: int = 0
+    ) -> mmap.mmap:
         """Zero-copy scale from an exported DMABUF fd; returns mapped capture buffer."""
         obuf = v4l2_buffer()
         obuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
         obuf.memory = V4L2_MEMORY_DMABUF
-        obuf.index = 0
+        obuf.index = in_index
         obuf.m.fd = dmabuf_fd
         obuf.bytesused = self.in_size
         obuf.length = self.in_size
@@ -667,7 +791,7 @@ class VpacMscM2M:
         cbuf = v4l2_buffer()
         cbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
         cbuf.memory = V4L2_MEMORY_MMAP
-        cbuf.index = 0
+        cbuf.index = cap_index
 
         fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_QBUF, obuf)
@@ -678,7 +802,7 @@ class VpacMscM2M:
 
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
-        return self._cap_mm
+        return self._cap_mms[cap_index]
 
     def scale_bytes(self, src_bytes: bytes, timeout_s: float = 1.0) -> bytes:
         self._out_mm.seek(0)
@@ -716,11 +840,18 @@ class VpacMscM2M:
             except OSError:
                 pass
             self._streaming = False
-        for attr in ("_out_mm", "_cap_mm"):
-            mm = getattr(self, attr, None)
-            if mm is not None:
-                mm.close()
-                setattr(self, attr, None)
+        if getattr(self, "_out_mm", None) is not None:
+            self._out_mm.close()
+            self._out_mm = None
+        for mm in getattr(self, "_cap_mms", []):
+            mm.close()
+        self._cap_mms = []
+        self._cap_mm = None
+        for fd_i in getattr(self, "cap_dmabuf_fds", []):
+            if fd_i >= 0:
+                os.close(fd_i)
+        self.cap_dmabuf_fds = []
+        self.cap_dmabuf_fd = -1
         if getattr(self, "fd", -1) >= 0:
             os.close(self.fd)
             self.fd = -1
@@ -730,6 +861,162 @@ class VpacMscM2M:
 
     def __exit__(self, *args):
         self.close()
+
+
+class VxeH264Enc:
+    """Zero-copy V4L2 M2M MPLANE wrapper for TI J721E VXE384 Hardware H.264 Encoder."""
+
+    def __init__(
+        self,
+        dev_path: Optional[str] = None,
+        width: int = 1016,
+        height: int = 760,
+        fps: int = 30,
+        bitrate: int = 12_000_000,
+        in_count: int = 2,
+        cap_count: int = 4,
+    ):
+        if dev_path is None:
+            found = find_vxe_enc_device()
+            if found is None:
+                raise RuntimeError("No TI VXE384 H.264 encoder device found (/dev/video*)")
+            dev_path, self.driver, self.card = found
+        else:
+            self.driver = ""
+            self.card = ""
+        self.dev_path = dev_path
+        self.fd = os.open(dev_path, os.O_RDWR)
+        self._streaming = False
+        self._cap_mms: list[mmap.mmap] = []
+
+        cap = v4l2_capability()
+        fcntl.ioctl(self.fd, VIDIOC_QUERYCAP, cap)
+        self.driver = cap.driver.decode("ascii", errors="ignore")
+        self.card = cap.card.decode("ascii", errors="ignore")
+
+        for cid, val in (
+            (V4L2_CID_MPEG_VIDEO_BITRATE, int(bitrate)),
+            (V4L2_CID_MPEG_VIDEO_GOP_SIZE, max(1, int(fps))),
+            (V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, max(1, int(fps))),
+        ):
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_S_CTRL, v4l2_control(id=cid, value=val))
+            except OSError:
+                pass
+
+        # Capture (H.264) format first, then Output (NV12) triggers stream creation
+        fmt_c = v4l2_format()
+        fmt_c.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+        fmt_c.fmt.pix_mp.width = width
+        fmt_c.fmt.pix_mp.height = height
+        fmt_c.fmt.pix_mp.pixelformat = _fourcc("H264")
+        fmt_c.fmt.pix_mp.num_planes = 1
+        fmt_c.fmt.pix_mp.field = V4L2_FIELD_NONE
+        fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt_c)
+        self.out_size = int(fmt_c.fmt.pix_mp.plane_fmt[0].sizeimage)
+
+        fmt_o = v4l2_format()
+        fmt_o.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+        fmt_o.fmt.pix_mp.width = width
+        fmt_o.fmt.pix_mp.height = height
+        fmt_o.fmt.pix_mp.pixelformat = _fourcc("NV12")
+        fmt_o.fmt.pix_mp.num_planes = 1
+        fmt_o.fmt.pix_mp.field = V4L2_FIELD_NONE
+        fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt_o)
+        self.width = int(fmt_o.fmt.pix_mp.width)
+        self.height = int(fmt_o.fmt.pix_mp.height)
+        self.in_size = int(fmt_o.fmt.pix_mp.plane_fmt[0].sizeimage)
+
+        req_o = v4l2_requestbuffers()
+        req_o.count = max(2, int(in_count))
+        req_o.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+        req_o.memory = V4L2_MEMORY_DMABUF
+        fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req_o)
+        self.in_count = int(req_o.count)
+
+        req_c = v4l2_requestbuffers()
+        req_c.count = max(2, int(cap_count))
+        req_c.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+        req_c.memory = V4L2_MEMORY_MMAP
+        fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req_c)
+        self.cap_count = int(req_c.count)
+
+        for idx in range(self.cap_count):
+            pl = (v4l2_plane * 1)()
+            buf = v4l2_buffer()
+            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+            buf.memory = V4L2_MEMORY_MMAP
+            buf.index = idx
+            buf.length = 1
+            buf.m.planes = pl
+            fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, buf)
+            mm = mmap.mmap(
+                self.fd,
+                pl[0].length,
+                mmap.MAP_SHARED,
+                mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=pl[0].m.mem_offset,
+            )
+            self._cap_mms.append(mm)
+            fcntl.ioctl(self.fd, VIDIOC_QBUF, buf)
+
+        fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
+        fcntl.ioctl(self.fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE))
+        self._streaming = True
+
+    def encode_dmabuf(self, dmabuf_fd: int, in_index: int = 0, timeout_s: float = 1.0) -> bytes:
+        """Zero-copy encode one NV12 DMABUF frame into Annex-B H.264 bytes."""
+        opl = (v4l2_plane * 1)()
+        opl[0].m.fd = dmabuf_fd
+        opl[0].bytesused = self.in_size
+        opl[0].length = self.in_size
+        obuf = v4l2_buffer()
+        obuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+        obuf.memory = V4L2_MEMORY_DMABUF
+        obuf.index = in_index % self.in_count
+        obuf.length = 1
+        obuf.m.planes = opl
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, obuf)
+
+        r, _, _ = select.select([self.fd], [], [], timeout_s)
+        if not r:
+            raise TimeoutError("VXE384 H.264 encode timeout")
+
+        cpl = (v4l2_plane * 1)()
+        cbuf = v4l2_buffer()
+        cbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+        cbuf.memory = V4L2_MEMORY_MMAP
+        cbuf.length = 1
+        cbuf.m.planes = cpl
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
+        nbytes = int(cpl[0].bytesused)
+        data = bytes(memoryview(self._cap_mms[cbuf.index])[:nbytes]) if nbytes > 0 else b""
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
+
+        # Dequeue finished input DMABUF
+        dpl = (v4l2_plane * 1)()
+        dbuf = v4l2_buffer()
+        dbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+        dbuf.memory = V4L2_MEMORY_DMABUF
+        dbuf.length = 1
+        dbuf.m.planes = dpl
+        fcntl.ioctl(self.fd, VIDIOC_DQBUF, dbuf)
+        return data
+
+    def close(self) -> None:
+        if getattr(self, "_streaming", False):
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
+                fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE))
+            except OSError:
+                pass
+            self._streaming = False
+        for mm in getattr(self, "_cap_mms", []):
+            mm.close()
+        self._cap_mms = []
+        if getattr(self, "fd", -1) >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
 
 def compute_flat_field_lsc(

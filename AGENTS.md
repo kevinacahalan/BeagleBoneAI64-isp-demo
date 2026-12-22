@@ -11,12 +11,13 @@ For the full register-level walkthrough of the 8-stage VISS0 pipeline and J721E 
 | Physical Address | Size | Region / Block | Notes |
 | --- | --- | --- | --- |
 | `0x00000000` | 32 KiB | R5F `mcu2_0` ATCM | Startup vectors & MPU init (`firmware/vpac_viss_r5f/start.S`) |
+| `0x04200000` | 64 KiB | `VXE384MP2` H.264 encoder | `img,vxe384` (`vxe-enc.ko` + `k3-j721e-beagleboneai64-vxe384.dtbo`); max `2048×2048` silicon ceiling, 2 hardware pipes (`base_pipe++ % 2` runs dual concurrent streams on Pipe 0 + Pipe 1) |
 | `0x0F000000` | 16 MiB | `VPAC0` MMIO window | Mapped Strongly-Ordered on R5F (MPU Region 3) |
 | `0x0F008000` | 16 KiB | `VPAC0_HTS` base | Hardware Thread Scheduler (`PIPE0` VISS0, `PIPE1` MSC0; `vpac_viss_hw.h:55`) |
 | `0x0F080000` | 384 KiB | `VPAC0_VISS0` base | LSE (`+0x400`), GLBCE (`+0x3800`), CFA (`+0x8000`), FlexCC (`+0x10000`), RAWFE (`+0x20000`), H3A (`+0x20400`), LSC (`+0x28000`), NSF4V (`+0x40000`), EE (`+0x50000`) |
 | `0x0F1C0000` | 4 KiB | `VPAC0_MSC0` base | 5-tap 32-phase polyphase scaler (Core `+0x0`, LSE `+0x800`; `HTS PIPE1 / HWA4 / DMA32 / DMA304`) |
 | `0x0F300000` | 512 KiB | `VPAC0_DRU1` base | External UTC (`VPAC_TC1`; Type-9 3D TRs only `8, 9, 10, 11` — not Type 15; `vpac_viss_hw.h:61`) |
-| `0x4F00000000` (`0x00000000` local) | 512 KiB | `VPAC0_SL2` SRAM | VISS0 in (`+0x00000`, 376 KiB — 47 lines @ 4056 px 10-bit), VISS0 out0 (`+0x5E000`, 64 KiB), out1 (`+0x6E000`, 64 KiB), H3A 8×6 (`+0x7E000`, 8 KiB); MSC0 (sequential with VISS0) in (`+0x00000`, 64 KiB), out (`+0x10000`, 64 KiB) |
+| `0x4F00000000` (`0x00000000` local) | 512 KiB | `VPAC0_SL2` SRAM | Disjoint concurrent layout: VISS0 in (`+0x00000`, 336 KiB — 42 lines @ 4056 px), VISS0 out0 (`+0x54000`, 48 KiB — 12 lines), out1 (`+0x60000`, 48 KiB — 12 lines), H3A 8×6 (`+0x6C000`, 8 KiB); MSC0 (concurrent with VISS0!) in (`+0x6E000`, 32 KiB — 8 lines), out (`+0x76000`, 32 KiB — 8 lines) |
 | `0x30000000` | 256 MiB | NAVSS0 MMIO window | SProxy, UDMAP, RingAcc, Mailboxes (R5F MPU Region 4, Strongly-Ordered) |
 | `0x31F81000` | 512 B | `mailbox0_cluster1` (`NAVSS0_MBOX_0_CLUSTER_1`) | `5c00000.r5f` remoteproc mailbox: FIFO 1 RX (`+0x44`, status `+0xC4`), FIFO 0 TX (`+0x40`); handles `RP_MBOX_SHUTDOWN` (`0xFFFFFF14` → `0xFFFFFF15`) |
 | `0xA2000000` | 1 MiB | R5F SHM + UDMA rings | Stock `memory@a2000000`; Normal Non-Cacheable (MPU Region 1); IPC v3 struct at `+0x0`, LSC table at `+0x4000` (16 KiB, up to 3,584 entries), H3A buffer at `+0x8000` |
@@ -31,7 +32,7 @@ For the full register-level walkthrough of the 8-stage VISS0 pipeline and J721E 
 | --- | --- | --- | --- | --- | --- |
 | `RA_UDMAP_TX_EXT` & `UDMAP_TX_ECHAN` | `0x34C4` / `0x350E` | `172..203` (`VPAC_TC0`) | `MAIN_0_R5_0` (`host 35`) | `MAIN_0_R5_0` (`host 35`) | Reserved |
 | `RA_UDMAP_TX_EXT` & `UDMAP_TX_ECHAN` | `0x34C4` / `0x350E` | `204..208` (`UTC1 ch 0..4`) | `MAIN_0_R5_0` (`host 35`) | `MAIN_0_R5_0` (`host 35`) | **Option 1 (R5F):** VISS0 ch `0..2`, MSC0 ch `3..4` |
-| `RA_UDMAP_TX_EXT` & `UDMAP_TX_ECHAN` | `0x34C4` / `0x350E` | `252..267` (`UTC1 ch 48..63`) | `MAIN_0_R5_0` (`host 35`) | **`HOST_A72_LINUX` (`host 12`)** | **Option 2 (Pure Linux A72):** VISS0 ch `48..49` |
+| `RA_UDMAP_TX_EXT` & `UDMAP_TX_ECHAN` | `0x34C4` / `0x350E` | `252..267` (`UTC1 ch 48..63`) | `MAIN_0_R5_0` (`host 35`) | **`HOST_A72_LINUX` (`host 12`)** | **Option 2 (Pure Linux A72):** VISS0 ch `48..50`, MSC0 ch `51..52` |
 
 External UTC PSI-L activation does **not** use `TISCI_MSG_RM_PSIL_PAIR` (returns `-EINVAL`). Set `DRU1_CHNRT_CFG(j) = BIT_ULL(19)` (`OWNER = PSI-L`), configure `TX_ECHAN`, and write `BIT(31)` to `PSILCFG_REG_ENABLE (0x0002)` and `PSILCFG_REG_RT_ENABLE (0x0408)` on PSI-L thread `0x4840 + utc_ch` via `TISCI_MSG_RM_PSIL_WRITE (0x1283)`.
 
@@ -54,6 +55,7 @@ External UTC PSI-L activation does **not** use `TISCI_MSG_RM_PSIL_PAIR` (returns
 | 4-lane IMX477 at `750 MHz` (`1500 Mbps/lane`) has massive CSI ECC/CRC storms, or >525 MHz link produces 0 frames | (1) Hardcoded `IOP_SYSCK_DIV=2` (`0x030b`) overflows the 2.1 GHz IOP PLL VCO ceiling above `525 MHz`; (2) `1500 Mbps` sits right on the J721E `cdns_dphy_rx` Band 18/19 boundary; (3) `do_div()` truncates 64-bit link bandwidth divisors to `u32` | Select `IOP_SYSCK_DIV=1` for `>525 MHz` (`div64_u64` for line length) and use `1050 MHz` (Band 21, `2.1 Gbps/lane`, bit-exact 60.7 fps @ 12.3 MP 10-bit / 40.0 fps 12-bit / 240 fps 1080p / 351 fps 720p) or `900 MHz` (Band 20) in `drivers/imx477/imx477.c` + `csi1-imx477.dtso` |
 | 4-lane IMX477 raw capture has 2–10 all-zero rows at bottom of frame | Either `vblank < 64` cuts off frame readout, or a cropped 2×2 binned mode lacks vertical `Y_ADD_END` margin (needs `>= 2*height + 20`) | Keep `IMX477_VBLANK_MIN = 64` and `Y_ADD_END - Y_ADD_STA + 1 >= 2*height + 20` on cropped 2×2 binned modes (`drivers/imx477/imx477.c`, `tools/dual_cam_web/{server,isp}.py`) |
 | `SRGGB12` / `RG12` rejected by `j721e-csi2rx` (`/dev/video1`) | Stock Linux 7.3 `cdns-csi2rx.c` & `j721e-csi2rx.c` omit `RAW12` (`0x2c`) from `formats[]` | Apply `platform/yocto/layers/meta-ai64/recipes-kernel/linux/files/0002-media-csi2rx-add-raw12-bayer-formats.patch` (and use 12-bit `in_bits=12` VPAC0 VISS0 support in `drivers/vpac_viss/vpac_viss_hw.c`) |
+| `vxe-enc` kernel oops on `>2048` resolution, or `1920×1080` DMABUF rejected, or stalls with `slices_per_picture=2` | (1) J721E VXE384MP2 silicon (`rev 0x3090a`) caps at **`2048×2048`** (`topaz_stream_create()` fails and stock `vxe_s_fmt()` derefs NULL); (2) `vxe-enc` requires `ALIGN_16(h)` backing bytes (`3,133,440` for `1920×1080`); (3) `vxe_v4l2.c` submits 1 coded buffer per frame so `slices_per_picture=2` stalls on frame 0 | Apply `platform/yocto/layers/meta-ai64/recipes-camera/ti-vxe-enc/files/0001-vxe-enc-linux-7.3-pipeline-and-safety-fixes.patch` (`2048×2048` cap, NULL check, `slices_per_picture=1` w/ `base_pipe++ % 2` for concurrent dual streams, 2-deep pipeline completion fix); MSC0 pads NV12 DMABUF backing size to `ALIGN(w,64)*ALIGN(h,16)*3/2` |
 
 ---
 
@@ -61,11 +63,12 @@ External UTC PSI-L activation does **not** use `TISCI_MSG_RM_PSIL_PAIR` (returns
 
 | Component | Build Command | Verify / Check |
 | --- | --- | --- |
-| Dual CSI DT overlays | `make -C platform/beagle-linux/overlays clean all` | Produces `csi0-imx219.dtbo`, `csi1-imx477.dtbo`, `csi1-vd66gy.dtbo` |
+| Dual CSI & VXE384 DT overlays | `make -C platform/beagle-linux/overlays clean all` | Produces `csi0-imx219.dtbo`, `csi1-imx477.dtbo`, `csi1-vd66gy.dtbo`, `vxe384.dtbo` |
 | 4-lane Sony IMX477 driver | `make -C drivers/imx477` (on board / `KDIR=...`) | `dmesg \| grep imx477` (`4-lane CSI-2, 1050 MHz link, IOP div=1 mpy=175`) |
 | Bare-metal R5F firmware (Option 1) | `make -C firmware/vpac_viss_r5f clean all` | Produces `j7-main-r5f0_0-fw` (~16.9 KB `.text`) |
 | Linux R5F M2M driver (Option 1) | `make -C drivers/vpac_viss_r5f` (on board / `KDIR=...`) | `cat /sys/devices/platform/ti-vpac-viss-r5f/stats` |
-| Linux A72 M2M driver (Option 2) | `make -C drivers/vpac_viss_linux` (on board / `KDIR=...`) | `cat /sys/devices/platform/ti-vpac-viss/stats` |
+| Linux A72 M2M driver (Option 2) | `make -C drivers/vpac_viss_linux` (on board / `KDIR=...`) | `cat /sys/devices/platform/ti-vpac-viss/stats` (`VISS0 + MSC0, UTC1 ch 48..52`) |
+| Zero-copy C recorder (`ai64-capture`) | `gcc -O2 -pthread tools/vpac_isp/ai64_capture.c -o ai64-capture` | `ai64-capture --mode h264 -W 2028 -H 1128 -s 1920x1080 -r 60 -n 120` |
 | Python tools & shell scripts | `python3 -m py_compile tools/vpac_isp/*.py tools/dual_cam_web/*.py` | `bash -n platform/beagle-linux/scripts/*.sh tools/dual_cam_web/run.sh` |
 | SVG benchmark charts | `python3 tools/gen_charts.py` | Regenerates `docs/assets/isp-bench-{dark,light}.svg` |
 | Yocto Poky 7.3 image | `KAS_BUILD_DIR=platform/yocto/build ./kas-container build platform/yocto/kas/ai64-poky.yml` | Produces `ai64-camera-image-beaglebone-ai64.rootfs.wic.xz` (~95 MiB) |

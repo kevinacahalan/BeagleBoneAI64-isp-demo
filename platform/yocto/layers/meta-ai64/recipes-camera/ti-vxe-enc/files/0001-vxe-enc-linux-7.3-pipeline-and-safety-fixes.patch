@@ -1,0 +1,149 @@
+diff --git a/encoder/topaz_api.c b/encoder/topaz_api.c
+index 697cd82..f617dbd 100644
+--- a/encoder/topaz_api.c
++++ b/encoder/topaz_api.c
+@@ -615,27 +615,6 @@ static int topaz_process_message(struct topaz_stream_context *str_ctx, struct mt
+ #ifdef DEBUG_ENCODER_DRIVER
+ 			pr_info("FRAMES_CODED[%d]\n", video->frames_encoded);
+ #endif
+-
+-			if (feedback_struct->coded_package->coded_buffer[0]) {
+-				/* Send callback for coded_buffer ready */
+-				global_topaz_core_context->vxe_str_processed_cb(str_ctx->vxe_ctx,
+-					VXE_CB_CODED_BUFF_READY,
+-					(void *)(feedback_struct->coded_package->coded_buffer[0]),
+-					feedback_struct->bytes_coded, video->frames_encoded,
+-					feedback_struct->frame_type);
+-			}
+-
+-			if (!str_ctx->vxe_ctx->eos) {
+-				if (feedback_struct->src_frame) {
+-					/* Send callback for src ready */
+-					global_topaz_core_context->vxe_str_processed_cb(
+-						str_ctx->vxe_ctx,
+-						VXE_CB_SRC_FRAME_RELEASE,
+-						(void *)(feedback_struct
+-								 ->src_frame),
+-						0, 0, 0);
+-				}
+-			}
+ 			if (video->flush_at_frame > 0 &&
+ 			    video->frames_encoded >= video->flush_at_frame)
+ 				feedback_struct->last_frame_encoded = TRUE;
+@@ -654,7 +633,10 @@ static int topaz_process_message(struct topaz_stream_context *str_ctx, struct mt
+ 			process_reconstructed(str_ctx, feedback_struct->is_coded, video->frame_type,
+ 					      &feedback_struct->recon_list);
+ 
+-			/* If there are more frames to be encoded, release the source slot */
++			/* Free source slot & update counters BEFORE V4L2 callbacks, so
++			 * VXE_CB_CODED_BUFF_READY -> v4l2_m2m_job_finish() -> device_run()
++			 * sees the freed slot and decremented frames_encoding immediately.
++			 */
+ 			if (video->frame_count == 0 ||
+ 			    video->encode_requested < video->frame_count)
+ 				video->source_slot_buff[feedback_struct->source_slot] = NULL;
+@@ -666,6 +648,27 @@ static int topaz_process_message(struct topaz_stream_context *str_ctx, struct mt
+ 			} else {
+ 				video->extra_wb_retrieved--;
+ 			}
++
++			if (!str_ctx->vxe_ctx->eos) {
++				if (feedback_struct->src_frame) {
++					/* Send callback for src ready */
++					global_topaz_core_context->vxe_str_processed_cb(
++						str_ctx->vxe_ctx,
++						VXE_CB_SRC_FRAME_RELEASE,
++						(void *)(feedback_struct
++								 ->src_frame),
++						0, 0, 0);
++				}
++			}
++
++			if (feedback_struct->coded_package->coded_buffer[0]) {
++				/* Send callback for coded_buffer ready */
++				global_topaz_core_context->vxe_str_processed_cb(str_ctx->vxe_ctx,
++					VXE_CB_CODED_BUFF_READY,
++					(void *)(feedback_struct->coded_package->coded_buffer[0]),
++					feedback_struct->bytes_coded, video->frames_encoded,
++					feedback_struct->frame_type);
++			}
+ 		} else {
+ 			if (feedback_struct->coded_package->coded_buffer[0]) {
+ 				/* Send callback for coded_buffer ready */
+diff --git a/encoder/vxe_enc.c b/encoder/vxe_enc.c
+index ef58158..26b9c6a 100644
+--- a/encoder/vxe_enc.c
++++ b/encoder/vxe_enc.c
+@@ -21,6 +21,9 @@
+ #include "topazmmu.h"
+ #include "vxe_enc.h"
+ 
++#ifdef MAX
++#undef MAX
++#endif
+ #define MAX(a, b, type) ({ \
+ 		type __a = a; \
+ 		type __b = b; \
+diff --git a/encoder/vxe_enc.h b/encoder/vxe_enc.h
+index 98ce3fd..3cf0041 100644
+--- a/encoder/vxe_enc.h
++++ b/encoder/vxe_enc.h
+@@ -142,9 +142,9 @@ struct vxe_dev {
+ #define S_FMT_FLAG_CAP_RECV 0x2
+ #define S_FMT_FLAG_STREAM_CREATED 0x4
+ 
+-#define VXE_ENCODER_MAX_WIDTH 1920
++#define VXE_ENCODER_MAX_WIDTH 2048
+ #define VXE_ENCODER_MIN_WIDTH 64
+-#define VXE_ENCODER_MAX_HEIGHT 1088
++#define VXE_ENCODER_MAX_HEIGHT 2048
+ #define VXE_ENCODER_MIN_HEIGHT 64
+ 
+ #define VXE_ENCODER_DEFAULT_HEIGHT 240
+diff --git a/encoder/vxe_v4l2.c b/encoder/vxe_v4l2.c
+index 89f96fa..5e65fa6 100644
+--- a/encoder/vxe_v4l2.c
++++ b/encoder/vxe_v4l2.c
+@@ -884,7 +884,7 @@ static int vxe_open(struct file *file)
+ 			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
+ 	v4l2_ctrl_new_std_menu(v4l2_ctrl_hdl, &vxe_enc_ctrl_ops,
+ 			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+-			       V4L2_MPEG_VIDEO_H264_LEVEL_5_1, 0,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_5_2, 0,
+ 			       V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
+ 	v4l2_ctrl_new_std(v4l2_ctrl_hdl, &vxe_enc_ctrl_ops,
+ 			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 2);
+@@ -1434,11 +1434,21 @@ static int vxe_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 	    (ctx->s_fmt_flags & S_FMT_FLAG_CAP_RECV)) {
+ 		/* if the stream has already been created for this context */
+ 		/* better destroy the original, and create a new one */
+-		if (ctx->s_fmt_flags & S_FMT_FLAG_STREAM_CREATED)
++		if (ctx->s_fmt_flags & S_FMT_FLAG_STREAM_CREATED) {
+ 			topaz_stream_destroy(ctx->topaz_str_context);
++			ctx->topaz_str_context = NULL;
++			ctx->s_fmt_flags &= ~S_FMT_FLAG_STREAM_CREATED;
++		}
+ 
+-		topaz_stream_create(ctx, &ctx->vparams, ((base_pipe++ % 2) ? 0 : 1), 2,
+-				&ctx->rc, &ctx->topaz_str_context);
++		ret = topaz_stream_create(ctx, &ctx->vparams, ((base_pipe++ % 2) ? 0 : 1), 2,
++					  &ctx->rc, &ctx->topaz_str_context);
++		if (ret || !ctx->topaz_str_context) {
++			dev_err(ctx->dev->dev,
++				"topaz_stream_create failed (%d) for %ux%u\n",
++				ret, ctx->vparams.width, ctx->vparams.frame_height);
++			ctx->topaz_str_context = NULL;
++			return -EINVAL;
++		}
+ 
+ 		topaz_h264_prepare_sequence_header(ctx->topaz_str_context,
+ 						   ctx->sh_params.width_in_mbs_minus1 + 1,
+@@ -1872,7 +1882,7 @@ static int vxe_enc_probe(struct platform_device *pdev)
+ 		goto out_vid_dev;
+ 	}
+ 
+-	ret = video_register_device(vfd, VFL_TYPE_VIDEO, 1);
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "Failed to register video device\n");
+ 		goto out_vid_reg;

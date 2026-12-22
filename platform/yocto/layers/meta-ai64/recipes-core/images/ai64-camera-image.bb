@@ -9,6 +9,7 @@ IMAGE_INSTALL:append = " \
     vpac-viss-r5f-fw \
     ti-vpac-viss-r5f \
     ti-vpac-viss-linux \
+    ti-vxe-enc \
     ai64-camera-tools \
     ai64-boot \
     ai64-sysconf \
@@ -37,6 +38,7 @@ IMAGE_BOOT_FILES:append = " \
     k3-j721e-beagleboneai64-csi0-imx219.dtbo;overlays/k3-j721e-beagleboneai64-csi0-imx219.dtbo \
     k3-j721e-beagleboneai64-csi1-vd66gy.dtbo;overlays/k3-j721e-beagleboneai64-csi1-vd66gy.dtbo \
     k3-j721e-beagleboneai64-csi1-imx477.dtbo;overlays/k3-j721e-beagleboneai64-csi1-imx477.dtbo \
+    k3-j721e-beagleboneai64-vxe384.dtbo;overlays/k3-j721e-beagleboneai64-vxe384.dtbo \
 "
 
 do_image_wic[depends] += "ai64-camera-overlays:do_deploy ai64-boot:do_deploy"

@@ -123,6 +123,7 @@
   bindCheckbox("csi0", "awb-csi0", "awb");
   bindCheckbox("csi0", "fliph-csi0", "flip_h");
   bindCheckbox("csi0", "flipv-csi0", "flip_v");
+  bindCheckbox("csi0", "pause-csi0", "paused");
   bindSlider("csi0", "aetarget-csi0", "val-aetarget-csi0", "ae_target", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi0", "exp-csi0", "val-exp-csi0", "exposure", (v) => `${v}`, parseInt);
   bindSlider("csi0", "gain-csi0", "val-gain-csi0", "analogue_gain", (v) => `${v}`, parseInt);
@@ -143,10 +144,46 @@
   // Bind CSI1 (IMX477 or VD66GY)
   bindVpacDrawer("csi1");
   bindCheckbox("csi1", "ae-csi1", "ae");
+  bindCheckbox("csi1", "fastfps-csi1", "fast_fps");
   bindCheckbox("csi1", "aelock-csi1", "ae_lock");
   bindCheckbox("csi1", "awb-csi1", "awb");
   bindCheckbox("csi1", "fliph-csi1", "flip_h");
   bindCheckbox("csi1", "flipv-csi1", "flip_v");
+  bindCheckbox("csi1", "pause-csi1", "paused");
+
+  // Hardware VXE384 H.264 record/stop + download buttons
+  const recState = { csi0: false, csi1: false };
+  document.querySelectorAll("[data-rec]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const camId = btn.dataset.rec;
+      const stopping = !!recState[camId];
+      try {
+        const res = await fetch(`/api/record/${camId}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: stopping ? "stop" : "start" }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          if (stopping) {
+            showToast(`${camId.toUpperCase()}: H.264 recording stopped — downloading…`);
+            setTimeout(() => {
+              const a = document.createElement("a");
+              a.href = `/recording/${camId}?t=${Date.now()}`;
+              a.download = "";
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            }, 350);
+          } else {
+            showToast(`${camId.toUpperCase()}: Hardware H.264 recording started`);
+          }
+        } else {
+          showToast(`${camId.toUpperCase()}: Record failed (${data.error || "error"})`);
+        }
+      } catch (_) {}
+    });
+  });
   bindSlider("csi1", "aetarget-csi1", "val-aetarget-csi1", "ae_target", (v) => v.toFixed(2), parseFloat);
   bindSlider(
     "csi1",
@@ -481,13 +518,17 @@
       if (aeLabel) aeLabel.textContent = isImx477 ? "Software auto exposure" : "Hardware auto exposure";
 
       const wrapAeTgt = document.getElementById("wrap-aetarget-csi1");
+      const wrapFastFps = document.getElementById("wrap-fastfps-csi1");
       const wrapEvBias = document.getElementById("wrap-evbias-csi1");
       const wrapAeLock = document.getElementById("wrap-aelock-csi1");
       if (wrapAeTgt) wrapAeTgt.style.display = isImx477 ? "" : "none";
+      if (wrapFastFps) wrapFastFps.style.display = isImx477 ? "" : "none";
       if (wrapEvBias) wrapEvBias.style.display = isImx477 ? "none" : "";
       if (wrapAeLock) wrapAeLock.style.display = isImx477 ? "none" : "";
 
       if (isImx477) {
+        const ffEl = document.getElementById("fastfps-csi1");
+        if (ffEl) ffEl.checked = !!cam.controls.fast_fps;
         setDisabled("aetarget-csi1", "wrap-aetarget-csi1", !cam.controls.ae);
         updateSliderValue("aetarget-csi1", "val-aetarget-csi1", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
       } else {
@@ -531,6 +572,16 @@
       if (tpOut) tpOut.textContent = tp === 0 ? "Live" : `Pat #${tp}`;
     }
 
+    const pauseEl = document.getElementById(`pause-${camId}`);
+    if (pauseEl) pauseEl.checked = !!cam.controls.paused;
+    const recBtn = document.getElementById(`rec-${camId}`);
+    if (recBtn) {
+      recBtn.style.display = cam.vxe_available ? "" : "none";
+      recState[camId] = !!cam.recording;
+      recBtn.textContent = cam.recording
+        ? `Stop H.264 (${cam.rec_frames || 0}f)`
+        : "Rec H.264";
+    }
     updateSliderValue(`exp-${camId}`, `val-exp-${camId}`, cam.controls.exposure, `${cam.controls.exposure}`);
     updateSliderValue(
       `gain-${camId}`,
