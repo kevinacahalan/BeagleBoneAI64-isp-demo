@@ -458,7 +458,7 @@ class VpacVissM2M:
         self.set_ctrl(V4L2_CID_RED_BALANCE, max(100, min(4000, int(round(r_gain * 1000)))))
         self.set_ctrl(V4L2_CID_BLUE_BALANCE, max(100, min(4000, int(round(b_gain * 1000)))))
         self.set_ctrl(V4L2_CID_GAIN, max(100, min(4000, int(round(global_gain * 1000)))))
-        self.set_ctrl(V4L2_CID_BRIGHTNESS, max(0, min(255, int(black_level))))
+        self.set_ctrl(V4L2_CID_BRIGHTNESS, max(0, min(1023, int(black_level))))
         self.set_ctrl(V4L2_CID_GAMMA, gamma_centi)
         self.set_ctrl(V4L2_CID_CONTRAST, max(50, min(150, int(contrast))))
         self.set_ctrl(V4L2_CID_SATURATION, max(0, min(200, int(saturation))))

@@ -73,9 +73,41 @@ IMX477_MODES: dict[str, dict[str, Any]] = {
     "4056x3040": {
         "width": 4056,
         "height": 3040,
-        "label": "12.3 MP Full (4056×3040)",
+        "bits": 10,
+        "mbus_fmt": "SRGGB10_1X10",
+        "fourcc": "RG10",
+        "black_level": 64,
+        "label": "12.3 MP Full 10-bit (4056×3040 · 60 fps)",
         "default_vblank": 64,
         "default_exposure": 2400,
+        "exposure_max": 12000,
+        "vblank_max": 12000,
+        "min_fps": 24.0,
+    },
+    "4056x3040_12b": {
+        "width": 4056,
+        "height": 3040,
+        "bits": 12,
+        "mbus_fmt": "SRGGB12_1X12",
+        "fourcc": "RG12",
+        "black_level": 256,
+        "label": "12.3 MP Full 12-bit (4056×3040 · 40 fps)",
+        "default_vblank": 64,
+        "default_exposure": 2400,
+        "exposure_max": 12000,
+        "vblank_max": 12000,
+        "min_fps": 20.0,
+    },
+    "4056x2288": {
+        "width": 4056,
+        "height": 2288,
+        "bits": 10,
+        "mbus_fmt": "SRGGB10_1X10",
+        "fourcc": "RG10",
+        "black_level": 64,
+        "label": "4K2K 16:9 10-bit (4056×2288 · 80 fps)",
+        "default_vblank": 64,
+        "default_exposure": 1800,
         "exposure_max": 12000,
         "vblank_max": 12000,
         "min_fps": 24.0,
@@ -83,9 +115,41 @@ IMX477_MODES: dict[str, dict[str, Any]] = {
     "2028x1520": {
         "width": 2028,
         "height": 1520,
-        "label": "2×2 Binned (2028×1520)",
+        "bits": 10,
+        "mbus_fmt": "SRGGB10_1X10",
+        "fourcc": "RG10",
+        "black_level": 64,
+        "label": "2×2 Binned 4:3 10-bit (2028×1520 · 180 fps)",
         "default_vblank": 64,
         "default_exposure": 1400,
+        "exposure_max": 8000,
+        "vblank_max": 12000,
+        "min_fps": 30.0,
+    },
+    "2028x1128": {
+        "width": 2028,
+        "height": 1128,
+        "bits": 10,
+        "mbus_fmt": "SRGGB10_1X10",
+        "fourcc": "RG10",
+        "black_level": 64,
+        "label": "1080p 16:9 Binning 10-bit (2028×1128 · 240 fps)",
+        "default_vblank": 64,
+        "default_exposure": 1000,
+        "exposure_max": 8000,
+        "vblank_max": 12000,
+        "min_fps": 30.0,
+    },
+    "1348x750": {
+        "width": 1348,
+        "height": 750,
+        "bits": 10,
+        "mbus_fmt": "SRGGB10_1X10",
+        "fourcc": "RG10",
+        "black_level": 64,
+        "label": "720p 16:9 Binning 10-bit (1348×750 · 240+ fps)",
+        "default_vblank": 64,
+        "default_exposure": 700,
         "exposure_max": 8000,
         "vblank_max": 12000,
         "min_fps": 30.0,
@@ -177,7 +241,7 @@ class CameraWorker:
             self.fourcc = "RG10"
             self.isp = BayerIsp(bayer="RGGB", bits=10, black_level=64)
             self.pixel_rate = 840_000_000
-            self.line_length = 4556
+            self.line_length = 4460
             self.sw_ae = Imx477SoftwareAE(
                 target_luma=0.24,
                 height=self.height,
@@ -297,6 +361,12 @@ class CameraWorker:
         self.sensor_mode = mode_id
         self.width = mcfg["width"]
         self.height = mcfg["height"]
+        self.bit_depth = int(mcfg.get("bits", 10))
+        self.mbus_fmt = str(mcfg.get("mbus_fmt", "SRGGB10_1X10"))
+        self.fourcc = str(mcfg.get("fourcc", "RG10"))
+        self.default_black_level = int(mcfg.get("black_level", 64))
+        self.settings.black_level = self.default_black_level
+        self.isp = BayerIsp(bayer="RGGB", bits=self.bit_depth, black_level=self.default_black_level)
         self.default_exposure = mcfg["default_exposure"]
         self.default_vblank = mcfg["default_vblank"]
         self.exposure_max = mcfg["exposure_max"]
@@ -939,7 +1009,7 @@ class CameraWorker:
             if "contrast" in payload:
                 self.settings.contrast = max(50, min(150, int(payload["contrast"])))
             if "black_level" in payload:
-                self.settings.black_level = max(0, min(128, int(payload["black_level"])))
+                self.settings.black_level = max(0, min(1023, int(payload["black_level"])))
             if "ccm_enable" in payload:
                 self.settings.ccm_enable = bool(payload["ccm_enable"])
             if "ae_metering" in payload:

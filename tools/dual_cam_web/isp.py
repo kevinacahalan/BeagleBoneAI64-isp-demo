@@ -63,7 +63,7 @@ def compute_h3a_stats(
     cols = int(h3a.get("cols", 8))
     rows = int(h3a.get("rows", 6))
     blk_per_win = max(1, int(h3a.get("blk_per_win", 1)))
-    eff_bl = float(black_level * 4 if in_bits <= 8 else black_level)
+    eff_bl = float(black_level * 4 if in_bits <= 8 else (black_level / 4.0 if in_bits >= 12 else black_level))
     denom = max(1023.0 - eff_bl, 1.0)
     center_mode = (metering == "center")
 
@@ -143,11 +143,11 @@ class FrameStats:
 
 
 class BayerIsp:
-    """Fast lookup-table Bayer ISP supporting 10-bit RGGB (IMX219) and 8-bit GRBG (VD66GY)."""
+    """Fast lookup-table Bayer ISP supporting 8/10/12-bit RGGB and GRBG."""
 
     def __init__(self, bayer: str, bits: int, black_level: int = 0):
         assert bayer in ("RGGB", "GRBG"), f"Unsupported bayer pattern: {bayer}"
-        assert bits in (8, 10), f"Unsupported bit depth: {bits}"
+        assert bits in (8, 10, 12), f"Unsupported bit depth: {bits}"
         self.bayer = bayer
         self.bits = bits
         self.black_level = black_level
@@ -200,7 +200,7 @@ class BayerIsp:
     def process_preview(self, raw_bytes: bytes, width: int, height: int, settings: IspSettings) -> Tuple[np.ndarray, FrameStats]:
         """Fast preview demosaic + AWB + sRGB gamma returning BGR uint8 + stats."""
         denom = float(self.max_val - self.black_level)
-        if self.bits == 10:
+        if self.bits > 8:
             raw = np.frombuffer(raw_bytes, dtype=np.uint16, count=width * height).reshape((height, width))
             # Exact 2x2 Bayer bin -> half-res RGB with full 10-bit linear precision before LUT
             if self.bayer == "RGGB":
@@ -247,9 +247,9 @@ class BayerIsp:
             lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
 
             bgr = np.empty((height // 2, width // 2, 3), dtype=np.uint8)
-            bgr[:, :, 0] = lut_b[np.minimum(b, 1023)]
-            bgr[:, :, 1] = lut_g[np.minimum(g, 1023)]
-            bgr[:, :, 2] = lut_r[np.minimum(r, 1023)]
+            bgr[:, :, 0] = lut_b[np.minimum(b, self.max_val)]
+            bgr[:, :, 1] = lut_g[np.minimum(g, self.max_val)]
+            bgr[:, :, 2] = lut_r[np.minimum(r, self.max_val)]
         else:
             raw = np.frombuffer(raw_bytes, dtype=np.uint8, count=width * height).reshape((height, width))
             if self.bayer == "GRBG":
@@ -327,11 +327,11 @@ class BayerIsp:
         b_gain = self.awb_b if settings.awb else settings.b_gain
         lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
 
-        if self.bits == 10:
+        if self.bits > 8:
             raw = np.frombuffer(raw_bytes, dtype=np.uint16, count=width * height).reshape((height, width))
             cv_code = cv2.COLOR_BAYER_BG2BGR if self.bayer == "RGGB" else cv2.COLOR_BAYER_GB2BGR
             bgr16 = cv2.cvtColor(raw, cv_code)
-            bgr16 = np.minimum(bgr16, 1023)
+            bgr16 = np.minimum(bgr16, self.max_val)
             bgr = np.empty((height, width, 3), dtype=np.uint8)
             bgr[:, :, 0] = lut_b[bgr16[:, :, 0]]
             bgr[:, :, 1] = lut_g[bgr16[:, :, 1]]

@@ -462,7 +462,8 @@ static void vpac_viss_job_work(struct work_struct *work)
 	p.in_bayer = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8 ||
 		      ctx->in_fourcc == V4L2_PIX_FMT_SGRBG10) ?
 		     VPAC_BAYER_GRBG : VPAC_BAYER_RGGB;
-	p.in_bits = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ? 8 : 10;
+	p.in_bits = (ctx->in_fourcc == V4L2_PIX_FMT_SGRBG8) ? 8 :
+		    ((ctx->in_fourcc == V4L2_PIX_FMT_SRGGB12) ? 12 : 10);
 	p.out_fmt = (ctx->out_fourcc == V4L2_PIX_FMT_UYVY) ?
 		    VPAC_OUT_FMT_UYVY : VPAC_OUT_FMT_YUYV;
 	p.r_gain_milli = ctx->r_gain_milli;
@@ -804,6 +805,10 @@ static int vpac_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc 
 		f->pixelformat = V4L2_PIX_FMT_SGRBG8;
 		return 0;
 	}
+	if (f->index == 3) {
+		f->pixelformat = V4L2_PIX_FMT_SRGGB12;
+		return 0;
+	}
 	return -EINVAL;
 }
 
@@ -844,12 +849,13 @@ static int vpac_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	bool is_out = V4L2_TYPE_IS_OUTPUT(f->type);
 	u32 w = clamp_t(u32, f->fmt.pix.width, MIN_W, MAX_W) & ~3U;
-	u32 h = clamp_t(u32, f->fmt.pix.height, MIN_H, MAX_H) & ~3U;
+	u32 h = clamp_t(u32, f->fmt.pix.height, MIN_H, MAX_H) & ~1U;
 	u32 fourcc = f->fmt.pix.pixelformat;
 	u32 bpp;
 
 	if (is_out) {
 		if (fourcc != V4L2_PIX_FMT_SRGGB10 &&
+		    fourcc != V4L2_PIX_FMT_SRGGB12 &&
 		    fourcc != V4L2_PIX_FMT_SGRBG10 &&
 		    fourcc != V4L2_PIX_FMT_SGRBG8)
 			fourcc = V4L2_PIX_FMT_SRGGB10;
@@ -954,7 +960,7 @@ static int vpac_open(struct file *file)
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_viss_ctrl_ops,
 			  V4L2_CID_GAIN, 100, 4000, 1, 1000);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_viss_ctrl_ops,
-			  V4L2_CID_BRIGHTNESS, 0, 255, 1, 64);
+			  V4L2_CID_BRIGHTNESS, 0, 1023, 1, 64);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_viss_ctrl_ops,
 			  V4L2_CID_GAMMA, 100, 300, 1, 220);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &vpac_viss_ctrl_ops,

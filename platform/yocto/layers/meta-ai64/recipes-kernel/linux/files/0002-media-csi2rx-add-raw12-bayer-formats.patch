@@ -1,0 +1,69 @@
+From: Kevin Cahalan <kevinacahalan@gmail.com>
+Subject: [PATCH] media: cadence/ti: add 12-bit Bayer (RAW12) formats to cdns-csi2rx and j721e-csi2rx
+
+The Cadence CSI2RX bridge (32-bit pixel bus, 2 pixels/clk for RAW12) and TI
+J721E CSI2RX SHIM (MIPI_CSI2_DT_RAW12 unpacked into 16-bit containers via
+SHIM_DMACNTX_SIZE_16) natively support 12-bit Bayer capture, but the format
+tables in Linux 7.3 only enumerate 8-bit and 10-bit Bayer.
+
+Add SBGGR12, SGBRG12, SGRBG12, and SRGGB12 to both drivers so 12-bit sensor
+modes such as Sony IMX477 4056x3040 @ 40 fps RAW12 work end-to-end.
+
+Signed-off-by: Kevin Cahalan <kevinacahalan@gmail.com>
+---
+ drivers/media/platform/cadence/cdns-csi2rx.c          |  4 ++++
+ drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c | 24 +++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/drivers/media/platform/cadence/cdns-csi2rx.c b/drivers/media/platform/cadence/cdns-csi2rx.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/cadence/cdns-csi2rx.c
++++ b/drivers/media/platform/cadence/cdns-csi2rx.c
+@@ -166,6 +166,10 @@ static const struct csi2rx_fmt formats[] = {
+ 	{ .code	= MEDIA_BUS_FMT_SGBRG10_1X10, .bpp = 10, .max_pixels = 2, },
+ 	{ .code	= MEDIA_BUS_FMT_SGRBG10_1X10, .bpp = 10, .max_pixels = 2, },
+ 	{ .code	= MEDIA_BUS_FMT_SRGGB10_1X10, .bpp = 10, .max_pixels = 2, },
++	{ .code	= MEDIA_BUS_FMT_SBGGR12_1X12, .bpp = 12, .max_pixels = 2, },
++	{ .code	= MEDIA_BUS_FMT_SGBRG12_1X12, .bpp = 12, .max_pixels = 2, },
++	{ .code	= MEDIA_BUS_FMT_SGRBG12_1X12, .bpp = 12, .max_pixels = 2, },
++	{ .code	= MEDIA_BUS_FMT_SRGGB12_1X12, .bpp = 12, .max_pixels = 2, },
+ 	{ .code	= MEDIA_BUS_FMT_RGB565_1X16,  .bpp = 16, .max_pixels = 1, },
+ 	{ .code	= MEDIA_BUS_FMT_RGB888_1X24,  .bpp = 24, .max_pixels = 1, },
+ 	{ .code	= MEDIA_BUS_FMT_BGR888_1X24,  .bpp = 24, .max_pixels = 1, },
+diff --git a/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c b/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c
++++ b/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c
+@@ -226,6 +226,30 @@ static const struct ti_csi2rx_fmt ti_csi2rx_formats[] = {
+ 		.bpp			= 16,
+ 		.size			= SHIM_DMACNTX_SIZE_16,
+ 	}, {
++		.fourcc			= V4L2_PIX_FMT_SBGGR12,
++		.code			= MEDIA_BUS_FMT_SBGGR12_1X12,
++		.csi_dt			= MIPI_CSI2_DT_RAW12,
++		.bpp			= 16,
++		.size			= SHIM_DMACNTX_SIZE_16,
++	}, {
++		.fourcc			= V4L2_PIX_FMT_SGBRG12,
++		.code			= MEDIA_BUS_FMT_SGBRG12_1X12,
++		.csi_dt			= MIPI_CSI2_DT_RAW12,
++		.bpp			= 16,
++		.size			= SHIM_DMACNTX_SIZE_16,
++	}, {
++		.fourcc			= V4L2_PIX_FMT_SGRBG12,
++		.code			= MEDIA_BUS_FMT_SGRBG12_1X12,
++		.csi_dt			= MIPI_CSI2_DT_RAW12,
++		.bpp			= 16,
++		.size			= SHIM_DMACNTX_SIZE_16,
++	}, {
++		.fourcc			= V4L2_PIX_FMT_SRGGB12,
++		.code			= MEDIA_BUS_FMT_SRGGB12_1X12,
++		.csi_dt			= MIPI_CSI2_DT_RAW12,
++		.bpp			= 16,
++		.size			= SHIM_DMACNTX_SIZE_16,
++	}, {
+ 		.fourcc			= V4L2_PIX_FMT_RGB565X,
+ 		.code			= MEDIA_BUS_FMT_RGB565_1X16,
+ 		.csi_dt			= MIPI_CSI2_DT_RGB565,
+--
+2.47.0

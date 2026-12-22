@@ -453,8 +453,21 @@
       if (isImx477 && cam.sensor_mode) {
         const modeSel = document.getElementById("mode-csi1");
         const modeOut = document.getElementById("val-mode-csi1");
+        if (modeSel && Array.isArray(cam.available_modes) && cam.available_modes.length) {
+          const curKeys = Array.from(modeSel.options).map((o) => o.value).join(",");
+          const newKeys = cam.available_modes.map((m) => m.id).join(",");
+          if (curKeys !== newKeys) {
+            modeSel.innerHTML = "";
+            for (const m of cam.available_modes) {
+              const opt = document.createElement("option");
+              opt.value = m.id;
+              opt.textContent = m.label;
+              modeSel.appendChild(opt);
+            }
+          }
+        }
         if (modeSel && !activeInputs.has("mode-csi1")) modeSel.value = cam.sensor_mode;
-        if (modeOut) modeOut.textContent = `${cam.width}×${cam.height}`;
+        if (modeOut) modeOut.textContent = `${cam.width}×${cam.height} (${cam.bit_depth || 10}b)`;
       }
       const titleEl = document.getElementById("title-csi1");
       const subEl = document.getElementById("sub-csi1");

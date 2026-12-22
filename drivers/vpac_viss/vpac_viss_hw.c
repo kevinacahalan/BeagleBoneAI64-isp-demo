@@ -231,12 +231,13 @@ static void program_rawfe_dpc(viss_iomem_t rawfe, viss_u8 strength, viss_u8 in_b
 		return;
 	}
 	/* Higher strength = lower threshold (more aggressive hot-pixel rejection).
-	 * PWL3 WB1 pre-scales 8-bit by 4x (-> 10-bit) and 10-bit by 2x (-> 11-bit).
+	 * PWL3 WB1 pre-scales 8-bit by 4x (-> 10-bit), 10-bit by 2x (-> 11-bit),
+	 * and 12-bit by 1x (-> 12-bit).
 	 */
 	if (strength > 100U)
 		strength = 100U;
 	{
-		viss_u32 scale = (in_bits > 8U) ? 2U : 1U;
+		viss_u32 scale = (in_bits >= 12U) ? 4U : ((in_bits > 8U) ? 2U : 1U);
 		viss_u32 base = (72U - ((viss_u32)strength * 56U) / 100U) * scale;
 		viss_u32 slp  = 24U - ((viss_u32)strength * 8U) / 100U;  /* 24 -> 16 in S12Q8 */
 		static const viss_u16 step_off[8] = { 0, 40, 80, 160, 320, 640, 1280, 2560 };
@@ -398,8 +399,12 @@ static void program_rawfe_h3a(viss_iomem_t viss, const struct vpac_viss_params *
 	calc_h3a_geom(p->width, p->height, &ww, &wh, &sh, &sv, &blks);
 	blk_sv = (p->height > 6U) ? ((p->height - 4U) & ~1U) : 0U;
 
-	/* Tap LSC output (pre-WB2): 8-bit is 4x->10b (SHIFT=0), 10-bit is 2x->11b (SHIFT=1 -> 10b) */
-	viss_wr32(rawfe, 0x190U, (((p->in_bits > 8U) ? 1U : 0U) << 2) | 3U); /* H3AMUX: SEL=3 (LSC out) */
+	/* Tap LSC output (pre-WB2): 8b->10b (SHIFT=0), 10b->11b (SHIFT=1), 12b->12b (SHIFT=2) */
+	{
+		viss_u32 h3a_shift = (p->in_bits >= 12U) ? 2U :
+				     ((p->in_bits > 8U) ? 1U : 0U);
+		viss_wr32(rawfe, 0x190U, (h3a_shift << 2) | 3U); /* H3AMUX: SEL=3 (LSC out) */
+	}
 	viss_wr32(rawfe, 0x194U, 0U);             /* H3ALUT: bypass */
 
 	/* Disable H3A while updating geometry */
@@ -755,11 +760,11 @@ static void program_cfa_bayer(viss_iomem_t cfa, viss_u8 bayer)
 static viss_u32 calc_wb2_gain(viss_u32 ch_milli, viss_u32 global_milli,
 			      viss_u8 in_bits, viss_u16 black_level)
 {
-	/* PWL3 WB1 pre-scales 8-bit by 4x (0..1020) and 10-bit by 2x (0..2046)
-	 * so WB2 U13Q9 gain keeps ~7.5x AWB+global_gain headroom for 10-bit
-	 * sensors (needed when VD66GY indoor B-gain > 3.5x with min-gain=1.0).
+	/* PWL3 WB1 pre-scales 8-bit by 4x (0..1020), 10-bit by 2x (0..2046),
+	 * and 12-bit by 1x (0..4095) so WB2 U13Q9 gain keeps ample AWB+global
+	 * gain headroom across all sensor bit depths.
 	 */
-	viss_u32 scale  = (in_bits <= 8U) ? 4U : 2U;
+	viss_u32 scale  = (in_bits >= 12U) ? 1U : ((in_bits <= 8U) ? 4U : 2U);
 	viss_u32 max_in = ((1U << in_bits) - 1U) * scale;
 	viss_u32 eff_bl = (viss_u32)black_level * scale;
 	viss_u32 denom = (max_in > eff_bl) ? (max_in - eff_bl) : max_in;
@@ -786,8 +791,9 @@ void vpac_viss_hw_update_wb_ccm(viss_iomem_t viss,
 {
 	viss_iomem_t rawfe = viss + VISS_RAWFE_OFF;
 	viss_iomem_t fcc = viss + VISS_FCC_OFF;
-	viss_u16 eff_bl = (p->in_bits <= 8U) ? (viss_u16)(p->black_level * 4U) :
-					       (viss_u16)(p->black_level * 2U);
+	viss_u16 eff_bl = (p->in_bits >= 12U) ? p->black_level :
+			  ((p->in_bits <= 8U) ? (viss_u16)(p->black_level * 4U) :
+						(viss_u16)(p->black_level * 2U));
 	viss_u32 neg_bl = (viss_u32)((viss_u16)(-(viss_s16)eff_bl));
 	viss_u32 gr, gg, gb, gph[4];
 	viss_u32 sat = p->saturation_pct;
@@ -881,7 +887,8 @@ void vpac_viss_hw_configure(viss_iomem_t viss, viss_iomem_t hts,
 	viss_u32 w = p->width;
 	viss_u32 h = p->height;
 	viss_u32 in_bpp = (p->in_bits > 8U) ? 2U : 1U;
-	viss_u32 pwl3_wb = (p->in_bits <= 8U) ? 2048U : 1024U; /* 4.0x for 8b->10b, 2.0x for 10b->11b */
+	viss_u32 pwl3_wb = (p->in_bits >= 12U) ? 512U :
+			   ((p->in_bits <= 8U) ? 2048U : 1024U); /* 1x for 12b, 2x for 10b, 4x for 8b */
 	viss_u32 is_nv16 = (p->out_fmt == VPAC_OUT_FMT_NV16) ? 1U : 0U;
 	viss_u32 sl2_in_stride = align64(w * in_bpp);
 	viss_u32 sl2_out0_stride = align64(is_nv16 ? w : (w * 2U));
