@@ -10,7 +10,8 @@
 set -euo pipefail
 
 ORIG_ARGS=("$@")
-CSI1_CAM="imx477"
+CSI1_CAM=""
+EXTLINUX="/boot/firmware/extlinux/extlinux.conf"
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	--csi1)
@@ -28,6 +29,16 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+# Keep the CSI1 sensor already enabled on this board unless --csi1 was given
+if [[ -z "$CSI1_CAM" ]]; then
+	if grep -qs '^[[:space:]]*fdtoverlays.*csi1-vd66gy\.dtbo' "$EXTLINUX"; then
+		CSI1_CAM="vd66gy"
+	else
+		CSI1_CAM="imx477"
+	fi
+	echo "[*] CSI1 sensor: $CSI1_CAM (override with --csi1)"
+fi
+
 case "$CSI1_CAM" in
 	imx477|vd66gy) ;;
 	*) echo "ERROR: --csi1 must be 'imx477' or 'vd66gy' (got '$CSI1_CAM')" >&2; exit 2 ;;
@@ -38,7 +49,6 @@ ROOT="$(cd "$HERE/../../.." && pwd)"
 OVERLAY_SRC_DIR="$ROOT/platform/beagle-linux/overlays"
 OVERLAY_DST_DIR="/boot/firmware/overlays"
 BASE_DTB="/boot/firmware/ti/k3-j721e-beagleboneai64.dtb"
-EXTLINUX="/boot/firmware/extlinux/extlinux.conf"
 KVER="$(uname -r)"
 
 CAM_OVERLAYS=(

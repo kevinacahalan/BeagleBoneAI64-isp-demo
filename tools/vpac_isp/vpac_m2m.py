@@ -26,6 +26,7 @@ V4L2_MEMORY_MMAP = 1
 V4L2_MEMORY_DMABUF = 4
 V4L2_MEMORY_FLAG_NON_COHERENT = 1
 V4L2_FIELD_NONE = 1
+V4L2_BUF_FLAG_ERROR = 0x00000040
 
 V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
 V4L2_CAP_VIDEO_M2M = 0x00008000
@@ -280,7 +281,52 @@ class v4l2_ext_controls(ctypes.Structure):
     ]
 
 
+class v4l2_fmtdesc(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("description", ctypes.c_uint8 * 32),
+        ("pixelformat", ctypes.c_uint32),
+        ("mbus_code", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class v4l2_fract(ctypes.Structure):
+    _fields_ = [
+        ("numerator", ctypes.c_uint32),
+        ("denominator", ctypes.c_uint32),
+    ]
+
+
+class v4l2_outputparm(ctypes.Structure):
+    _fields_ = [
+        ("capability", ctypes.c_uint32),
+        ("outputmode", ctypes.c_uint32),
+        ("timeperframe", v4l2_fract),
+        ("extendedmode", ctypes.c_uint32),
+        ("writebuffers", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 4),
+    ]
+
+
+class _parm_union(ctypes.Union):
+    _fields_ = [
+        ("output", v4l2_outputparm),
+        ("raw_data", ctypes.c_uint8 * 200),
+    ]
+
+
+class v4l2_streamparm(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("parm", _parm_union),
+    ]
+
+
 VIDIOC_QUERYCAP = _IOR(ord("V"), 0, ctypes.sizeof(v4l2_capability))
+VIDIOC_ENUM_FMT = _IOWR(ord("V"), 2, ctypes.sizeof(v4l2_fmtdesc))
 VIDIOC_S_FMT = _IOWR(ord("V"), 5, ctypes.sizeof(v4l2_format))
 VIDIOC_REQBUFS = _IOWR(ord("V"), 8, ctypes.sizeof(v4l2_requestbuffers))
 VIDIOC_QUERYBUF = _IOWR(ord("V"), 9, ctypes.sizeof(v4l2_buffer))
@@ -289,9 +335,39 @@ VIDIOC_EXPBUF = _IOWR(ord("V"), 16, ctypes.sizeof(v4l2_exportbuffer))
 VIDIOC_DQBUF = _IOWR(ord("V"), 17, ctypes.sizeof(v4l2_buffer))
 VIDIOC_STREAMON = _IOW(ord("V"), 18, ctypes.sizeof(ctypes.c_int))
 VIDIOC_STREAMOFF = _IOW(ord("V"), 19, ctypes.sizeof(ctypes.c_int))
+VIDIOC_S_PARM = _IOWR(ord("V"), 22, ctypes.sizeof(v4l2_streamparm))
 VIDIOC_S_CTRL = _IOWR(ord("V"), 28, ctypes.sizeof(v4l2_control))
 VIDIOC_G_EXT_CTRLS = _IOWR(ord("V"), 71, ctypes.sizeof(v4l2_ext_controls))
 VIDIOC_S_EXT_CTRLS = _IOWR(ord("V"), 72, ctypes.sizeof(v4l2_ext_controls))
+
+
+def enum_capture_fourccs(dev_path: str) -> set[str]:
+    """Return set of 4-char pixel format codes supported on a V4L2 capture node."""
+    fmts: set[str] = set()
+    try:
+        fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return fmts
+    try:
+        idx = 0
+        while idx < 64:
+            fdsc = v4l2_fmtdesc()
+            fdsc.index = idx
+            fdsc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+            try:
+                fcntl.ioctl(fd, VIDIOC_ENUM_FMT, fdsc)
+            except OSError:
+                break
+            pf = fdsc.pixelformat
+            code = bytes([pf & 0xFF, (pf >> 8) & 0xFF, (pf >> 16) & 0xFF, (pf >> 24) & 0xFF]).decode(
+                "ascii", errors="ignore"
+            )
+            if len(code) == 4:
+                fmts.add(code)
+            idx += 1
+    finally:
+        os.close(fd)
+    return fmts
 
 
 def find_vpac_m2m_device(driver_prefix: str = "ti-vpac-viss") -> Optional[Tuple[str, str, str]]:
@@ -587,6 +663,8 @@ class VpacVissM2M:
 
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+        if (cbuf.flags & V4L2_BUF_FLAG_ERROR) or (obuf.flags & V4L2_BUF_FLAG_ERROR):
+            raise RuntimeError(f"VPAC VISS M2M frame error (cb=0x{cbuf.flags:x} ob=0x{obuf.flags:x})")
         return self._cap_mms[cap_index]
 
     def process_raw(self, raw_bytes: bytes, timeout_s: float = 1.0) -> bytes:
@@ -613,6 +691,8 @@ class VpacVissM2M:
 
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+        if (cbuf.flags & V4L2_BUF_FLAG_ERROR) or (obuf.flags & V4L2_BUF_FLAG_ERROR):
+            raise RuntimeError(f"VPAC VISS M2M frame error (cb=0x{cbuf.flags:x} ob=0x{obuf.flags:x})")
 
         self._cap_mm.seek(0)
         return self._cap_mm.read(self.out_size)
@@ -802,6 +882,8 @@ class VpacMscM2M:
 
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+        if (cbuf.flags & V4L2_BUF_FLAG_ERROR) or (obuf.flags & V4L2_BUF_FLAG_ERROR):
+            raise RuntimeError(f"VPAC MSC0 M2M frame error (cb=0x{cbuf.flags:x} ob=0x{obuf.flags:x})")
         return self._cap_mms[cap_index]
 
     def scale_bytes(self, src_bytes: bytes, timeout_s: float = 1.0) -> bytes:
@@ -828,6 +910,8 @@ class VpacMscM2M:
 
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, obuf)
+        if (cbuf.flags & V4L2_BUF_FLAG_ERROR) or (obuf.flags & V4L2_BUF_FLAG_ERROR):
+            raise RuntimeError(f"VPAC MSC0 M2M frame error (cb=0x{cbuf.flags:x} ob=0x{obuf.flags:x})")
 
         self._cap_mm.seek(0)
         return self._cap_mm.read(self.out_size)
@@ -903,6 +987,16 @@ class VxeH264Enc:
                 fcntl.ioctl(self.fd, VIDIOC_S_CTRL, v4l2_control(id=cid, value=val))
             except OSError:
                 pass
+
+        # Set target framerate via VIDIOC_S_PARM before S_FMT so rate control & SPS VUI match
+        try:
+            sp = v4l2_streamparm()
+            sp.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+            sp.parm.output.timeperframe.numerator = 1
+            sp.parm.output.timeperframe.denominator = max(1, int(fps))
+            fcntl.ioctl(self.fd, VIDIOC_S_PARM, sp)
+        except OSError:
+            pass
 
         # Capture (H.264) format first, then Output (NV12) triggers stream creation
         fmt_c = v4l2_format()
@@ -989,8 +1083,9 @@ class VxeH264Enc:
         cbuf.length = 1
         cbuf.m.planes = cpl
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, cbuf)
+        cap_err = bool(cbuf.flags & V4L2_BUF_FLAG_ERROR)
         nbytes = int(cpl[0].bytesused)
-        data = bytes(memoryview(self._cap_mms[cbuf.index])[:nbytes]) if nbytes > 0 else b""
+        data = bytes(memoryview(self._cap_mms[cbuf.index])[:nbytes]) if (nbytes > 0 and not cap_err) else b""
         fcntl.ioctl(self.fd, VIDIOC_QBUF, cbuf)
 
         # Dequeue finished input DMABUF
@@ -1001,6 +1096,8 @@ class VxeH264Enc:
         dbuf.length = 1
         dbuf.m.planes = dpl
         fcntl.ioctl(self.fd, VIDIOC_DQBUF, dbuf)
+        if cap_err or (dbuf.flags & V4L2_BUF_FLAG_ERROR):
+            raise RuntimeError(f"VXE384 H.264 buffer error (cb=0x{cbuf.flags:x} ob=0x{dbuf.flags:x})")
         return data
 
     def close(self) -> None:

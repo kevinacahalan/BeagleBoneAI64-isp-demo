@@ -7,8 +7,9 @@
 #   - Dual CSI overlays (IMX219 + IMX477 4-lane or VD66GY) + sensor module (via setup-cameras.sh)
 #   - /lib/firmware/j7-main-r5f0_0-fw (from firmware/vpac_viss_r5f/ or --fw PATH)
 #   - /lib/modules/$(uname -r)/updates/ti_vpac_viss_r5f.ko
-#   - /opt/ai64-cameras/tools/{dual_cam_web,vpac_isp} + /usr/local/bin/ai64-dual-cam-web
+#   - /opt/ai64-cameras/tools/{dual_cam_web,vpac_isp} + /usr/local/bin/{ai64-dual-cam-web,ai64-capture}
 #   - vpac-viss-r5f.service (enabled) and dual-cam-web.service (enabled with --enable-web)
+# Not installed on Debian: H.264 (vxe-enc.ko) and 12-bit RG12 (needs a kernel patch); see README.md.
 #
 # Usage:
 #   sudo ./platform/beagle-linux/scripts/install-beagle.sh [--csi1 imx477|vd66gy] [--fw /path/to/j7-main-r5f0_0-fw] [--enable-web]
@@ -19,7 +20,7 @@ ORIG_ARGS=("$@")
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 KVER="$(uname -r)"
-CSI1_CAM="imx477"
+CSI1_CAM=""
 FW_PATH=""
 ENABLE_WEB=0
 
@@ -38,7 +39,7 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	-h|--help)
-		sed -n '2,15p' "$0"
+		sed -n '2,18p' "$0"
 		exit 0
 		;;
 	*)
@@ -71,7 +72,7 @@ if [[ -z "$FW_PATH" ]]; then
 fi
 
 # 2. Install CSI overlays + out-of-tree CSI1 sensor module + extlinux.conf entries
-"$HERE/setup-cameras.sh" --csi1 "$CSI1_CAM"
+"$HERE/setup-cameras.sh" ${CSI1_CAM:+--csi1 "$CSI1_CAM"}
 
 # 3. Install bare-metal R5F firmware
 install -d /lib/firmware
@@ -100,6 +101,15 @@ install -m 0644 "$ROOT/tools/dual_cam_web/static/"* /opt/ai64-cameras/tools/dual
 install -m 0644 "$ROOT/tools/vpac_isp/vpac_m2m.py" /opt/ai64-cameras/tools/vpac_isp/
 install -m 0755 "$ROOT/tools/vpac_isp/benchmark_isp.py" /opt/ai64-cameras/tools/vpac_isp/
 install -m 0755 "$ROOT/tools/vpac_isp/patch_sysfw_rm.py" /opt/ai64-cameras/tools/vpac_isp/
+gcc -O3 -pthread "$ROOT/tools/vpac_isp/ai64_capture.c" -o /usr/local/bin/ai64-capture
+echo "[+] Installed /usr/local/bin/ai64-capture"
+if [[ -f /usr/include/jpeglib.h ]]; then
+	gcc -O3 -shared -fPIC "$ROOT/tools/dual_cam_web/fastjpeg.c" -ljpeg \
+		-o /opt/ai64-cameras/tools/dual_cam_web/libfastjpeg.so
+	echo "[+] Installed libfastjpeg.so"
+else
+	echo "[!] libjpeg-dev not installed; the web preview uses the slower OpenCV JPEG path"
+fi
 # Ensure non-root users running ai64-dual-cam-web can persist settings & LSC calibration
 STATE_OWNER="${SUDO_USER:-root}"
 chown "${STATE_OWNER}:video" /opt/ai64-cameras/tools/dual_cam_web/state 2>/dev/null || chown "${STATE_OWNER}" /opt/ai64-cameras/tools/dual_cam_web/state

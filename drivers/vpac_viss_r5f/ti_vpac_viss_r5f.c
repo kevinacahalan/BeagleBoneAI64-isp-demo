@@ -12,6 +12,8 @@
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/of.h>
+#include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/dma-mapping.h>
 #include <linux/delay.h>
@@ -22,6 +24,7 @@
 #include <media/v4l2-device.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-ctrls.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/videobuf2-dma-contig.h>
@@ -80,8 +83,30 @@ struct vpac_r5f_dev {
 	u64 total_msc_us;
 };
 
+/* An M2M device reports the OUTPUT queue's colorimetry on its CAPTURE queue */
+struct vpac_colorimetry {
+	u32 colorspace, ycbcr_enc, quantization, xfer_func;
+};
+
+static void vpac_get_color(const struct vpac_colorimetry *c, struct v4l2_pix_format *pix)
+{
+	pix->colorspace   = c->colorspace ? c->colorspace : V4L2_COLORSPACE_SRGB;
+	pix->ycbcr_enc    = c->ycbcr_enc;
+	pix->quantization = c->quantization;
+	pix->xfer_func    = c->xfer_func;
+}
+
+static void vpac_set_color(struct vpac_colorimetry *c, const struct v4l2_pix_format *pix)
+{
+	c->colorspace   = pix->colorspace;
+	c->ycbcr_enc    = pix->ycbcr_enc;
+	c->quantization = pix->quantization;
+	c->xfer_func    = pix->xfer_func;
+}
+
 struct vpac_msc_ctx {
 	struct v4l2_fh fh;
+	struct vpac_colorimetry color;
 	struct vpac_r5f_dev *dev;
 	u32 in_width, in_height, in_bytesperline, in_sizeimage;
 	u32 out_width, out_height, out_bytesperline, out_sizeimage;
@@ -91,6 +116,7 @@ struct vpac_msc_ctx {
 
 struct vpac_r5f_ctx {
 	struct v4l2_fh fh;
+	struct vpac_colorimetry color;
 	struct vpac_r5f_dev *dev;
 	struct v4l2_ctrl_handler ctrl_hdl;
 
@@ -133,8 +159,8 @@ static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
 			u32 *out_r0, u32 *out_r1)
 {
 	struct vpac_r5f_shm __iomem *shm = (struct vpac_r5f_shm __iomem *)dev->shm_io;
+	ktime_t deadline;
 	u32 seq;
-	int i;
 
 	if (p)
 		memcpy_toio(&shm->params, p, sizeof(*p));
@@ -147,7 +173,9 @@ static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
 	writel(seq, &shm->cmd_seq);
 	wmb();
 
-	for (i = 0; i < 6000; i++) {
+	/* Outwait the R5F: 200 ms frame timeout plus recovery of either engine */
+	deadline = ktime_add_ms(ktime_get(), 600);
+	do {
 		if (readl(&shm->ack_seq) == seq) {
 			rmb();
 			if (out_hw_us)  *out_hw_us  = readl(&shm->hw_us);
@@ -157,7 +185,7 @@ static int r5f_send_cmd(struct vpac_r5f_dev *dev, u32 cmd,
 			return 0;
 		}
 		usleep_range(25, 50);
-	}
+	} while (ktime_before(ktime_get(), deadline));
 	return -ETIMEDOUT;
 }
 
@@ -168,8 +196,8 @@ static int r5f_send_msc(struct vpac_r5f_dev *dev,
 			u32 *out_r0, u32 *out_r1)
 {
 	struct vpac_r5f_shm __iomem *shm = (struct vpac_r5f_shm __iomem *)dev->shm_io;
+	ktime_t deadline;
 	u32 seq;
-	int i;
 
 	memcpy_toio(&shm->msc_params, m, sizeof(*m));
 	writeq(src_pa, &shm->msc_src_pa);
@@ -180,7 +208,9 @@ static int r5f_send_msc(struct vpac_r5f_dev *dev,
 	writel(seq, &shm->msc_cmd_seq);
 	wmb();
 
-	for (i = 0; i < 6000; i++) {
+	/* Outwait the R5F: 2 x 200 ms Y+UV timeout plus recovery of either engine */
+	deadline = ktime_add_ms(ktime_get(), 600);
+	do {
 		if (readl(&shm->msc_ack_seq) == seq) {
 			rmb();
 			if (out_hw_us)  *out_hw_us  = readl(&shm->msc_hw_us);
@@ -190,7 +220,7 @@ static int r5f_send_msc(struct vpac_r5f_dev *dev,
 			return 0;
 		}
 		usleep_range(25, 50);
-	}
+	} while (ktime_before(ktime_get(), deadline));
 	return -ETIMEDOUT;
 }
 
@@ -290,9 +320,7 @@ static void vpac_r5f_job_work(struct work_struct *work)
 	}
 	mutex_unlock(&dev->rpc_lock);
 
-	dst_vb->vb2_buf.timestamp = src_vb->vb2_buf.timestamp;
-	dst_vb->timecode = src_vb->timecode;
-	dst_vb->flags = src_vb->flags;
+	v4l2_m2m_buf_copy_metadata(src_vb, dst_vb);
 	vb2_set_plane_payload(&dst_vb->vb2_buf, 0, ctx->out_sizeimage);
 
 	v4l2_m2m_buf_done(src_vb, state);
@@ -564,12 +592,14 @@ static int vpac_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.field        = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = is_out ? ctx->in_bytesperline : ctx->out_bytesperline;
 	f->fmt.pix.sizeimage    = is_out ? ctx->in_sizeimage : ctx->out_sizeimage;
-	f->fmt.pix.colorspace   = is_out ? V4L2_COLORSPACE_RAW : V4L2_COLORSPACE_SRGB;
+	vpac_get_color(&ctx->color, &f->fmt.pix);
 	return 0;
 }
 
 static int vpac_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct vpac_r5f_ctx *ctx = fh ? container_of(fh, struct vpac_r5f_ctx, fh) : NULL;
 	bool is_out = V4L2_TYPE_IS_OUTPUT(f->type);
 	u32 w = clamp_t(u32, f->fmt.pix.width, MIN_W, MAX_W) & ~3U;
 	u32 h = clamp_t(u32, f->fmt.pix.height, MIN_H, MAX_H) & ~1U;
@@ -602,7 +632,10 @@ static int vpac_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.height       = h;
 	f->fmt.pix.pixelformat  = fourcc;
 	f->fmt.pix.field        = V4L2_FIELD_NONE;
-	f->fmt.pix.colorspace   = is_out ? V4L2_COLORSPACE_RAW : V4L2_COLORSPACE_SRGB;
+	if (!is_out && ctx)
+		vpac_get_color(&ctx->color, &f->fmt.pix);
+	else if (!f->fmt.pix.colorspace)
+		f->fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
 	return 0;
 }
 
@@ -610,20 +643,33 @@ static int vpac_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 	struct vpac_r5f_ctx *ctx;
+	struct vb2_queue *out_vq, *cap_vq;
 	int ret;
 
 	if (!fh)
 		return -EINVAL;
 	ctx = container_of(fh, struct vpac_r5f_ctx, fh);
+
+	out_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
+	cap_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+	if (vb2_is_busy(V4L2_TYPE_IS_OUTPUT(f->type) ? out_vq : cap_vq))
+		return -EBUSY;
+
 	ret = vpac_try_fmt(file, priv, f);
 	if (ret)
 		return ret;
+	/* Width/height are shared: do not resize under the other queue's buffers */
+	if ((f->fmt.pix.width != ctx->width || f->fmt.pix.height != ctx->height) &&
+	    (vb2_is_busy(out_vq) || vb2_is_busy(cap_vq)))
+		return -EBUSY;
 	ctx->width = f->fmt.pix.width;
 	ctx->height = f->fmt.pix.height;
-	if (V4L2_TYPE_IS_OUTPUT(f->type))
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
 		ctx->in_fourcc = f->fmt.pix.pixelformat;
-	else
+		vpac_set_color(&ctx->color, &f->fmt.pix);
+	} else {
 		ctx->out_fourcc = f->fmt.pix.pixelformat;
+	}
 	vpac_update_sizes(ctx);
 	return 0;
 }
@@ -645,6 +691,8 @@ static const struct v4l2_ioctl_ops vpac_ioctl_ops = {
 	.vidioc_expbuf           = v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon         = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff        = v4l2_m2m_ioctl_streamoff,
+	.vidioc_subscribe_event  = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
 static int vpac_open(struct file *file)
@@ -744,7 +792,7 @@ static const struct v4l2_file_operations vpac_fops = {
 
 /* ---------------- VPAC0 MSC0 Hardware Multi-Scaler M2M Device ---------------- */
 
-static u32 msc_sizeimage(u32 fourcc, u32 w, u32 h)
+static u32 msc_payload_size(u32 fourcc, u32 w, u32 h)
 {
 	if (fourcc == V4L2_PIX_FMT_NV16)
 		return w * h * 2U;
@@ -753,12 +801,38 @@ static u32 msc_sizeimage(u32 fourcc, u32 w, u32 h)
 	return w * h;
 }
 
+static u32 msc_sizeimage(u32 fourcc, u32 w, u32 h, bool is_cap)
+{
+	u32 sz = msc_payload_size(fourcc, w, h);
+
+	if (is_cap && fourcc == V4L2_PIX_FMT_NV12) {
+		u32 vxe_min = (ALIGN(w, 64U) * ALIGN(h, 16U) * 3U) / 2U;
+
+		if (sz < vxe_min)
+			sz = vxe_min;
+	}
+	return sz;
+}
+
+static u32 msc_min_dim(u32 in_dim, u32 abs_min)
+{
+	u32 m = (((in_dim + 3U) / 4U) + 1U) & ~1U;
+
+	if (m < abs_min)
+		m = abs_min;
+	if (m > in_dim)
+		m = in_dim & ~1U;
+	return m;
+}
+
 static void msc_update_sizes(struct vpac_msc_ctx *ctx)
 {
 	ctx->in_bytesperline  = ctx->in_width;
-	ctx->in_sizeimage     = msc_sizeimage(ctx->in_fourcc, ctx->in_width, ctx->in_height);
+	ctx->in_sizeimage     = msc_sizeimage(ctx->in_fourcc, ctx->in_width,
+					      ctx->in_height, false);
 	ctx->out_bytesperline = ctx->out_width;
-	ctx->out_sizeimage    = msc_sizeimage(ctx->out_fourcc, ctx->out_width, ctx->out_height);
+	ctx->out_sizeimage    = msc_sizeimage(ctx->out_fourcc, ctx->out_width,
+					      ctx->out_height, true);
 }
 
 static void vpac_msc_job_work(struct work_struct *work)
@@ -796,7 +870,8 @@ static void vpac_msc_job_work(struct work_struct *work)
 	m.out_stride = ctx->out_bytesperline;
 	if (ctx->in_fourcc == V4L2_PIX_FMT_NV16 && ctx->out_fourcc == V4L2_PIX_FMT_NV12)
 		m.fmt = VPAC_MSC_FMT_NV16_NV12;
-	else if (ctx->out_fourcc == V4L2_PIX_FMT_NV12)
+	else if (ctx->in_fourcc != V4L2_PIX_FMT_GREY &&
+		 ctx->out_fourcc == V4L2_PIX_FMT_NV12)
 		m.fmt = VPAC_MSC_FMT_NV12;
 	else
 		m.fmt = VPAC_MSC_FMT_GREY;
@@ -818,10 +893,10 @@ static void vpac_msc_job_work(struct work_struct *work)
 	}
 	mutex_unlock(&dev->msc_rpc_lock);
 
-	dst_vb->vb2_buf.timestamp = src_vb->vb2_buf.timestamp;
-	dst_vb->timecode = src_vb->timecode;
-	dst_vb->flags = src_vb->flags;
-	vb2_set_plane_payload(&dst_vb->vb2_buf, 0, ctx->out_sizeimage);
+	v4l2_m2m_buf_copy_metadata(src_vb, dst_vb);
+	vb2_set_plane_payload(&dst_vb->vb2_buf, 0,
+			      msc_payload_size(ctx->out_fourcc,
+					       ctx->out_width, ctx->out_height));
 
 	v4l2_m2m_buf_done(src_vb, state);
 	v4l2_m2m_buf_done(dst_vb, state);
@@ -847,16 +922,6 @@ static int msc_vb2_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	unsigned int size = V4L2_TYPE_IS_OUTPUT(vq->type) ?
 			    ctx->in_sizeimage : ctx->out_sizeimage;
 
-	/* Pad exported NV12 capture DMABUF backing size to VXE384's 64x16 MB alignment
-	 * (e.g. 1920x1080 -> 1920*1088*3/2) while keeping bytesused = w*h*3/2.
-	 */
-	if (!V4L2_TYPE_IS_OUTPUT(vq->type) && ctx->out_fourcc == V4L2_PIX_FMT_NV12) {
-		unsigned int vxe_min =
-			(ALIGN(ctx->out_width, 64U) * ALIGN(ctx->out_height, 16U) * 3U) / 2U;
-		if (size < vxe_min)
-			size = vxe_min;
-	}
-
 	if (*nplanes)
 		return sizes[0] < size ? -EINVAL : 0;
 	*nplanes = 1;
@@ -867,12 +932,40 @@ static int msc_vb2_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 static int msc_vb2_buf_prepare(struct vb2_buffer *vb)
 {
 	struct vpac_msc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-	unsigned int size = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
-			    ctx->in_sizeimage : ctx->out_sizeimage;
+	bool is_out = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type);
+	unsigned int min_size = is_out ? ctx->in_sizeimage : ctx->out_sizeimage;
+	unsigned int payload = is_out ? ctx->in_sizeimage :
+			       msc_payload_size(ctx->out_fourcc,
+						ctx->out_width, ctx->out_height);
 
-	if (vb2_plane_size(vb, 0) < size)
+	if (vb2_plane_size(vb, 0) < min_size)
 		return -EINVAL;
-	vb2_set_plane_payload(vb, 0, size);
+	vb2_set_plane_payload(vb, 0, payload);
+	return 0;
+}
+
+static int msc_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct vpac_msc_ctx *ctx = vb2_get_drv_priv(q);
+	struct vb2_v4l2_buffer *vbuf;
+
+	if ((ctx->in_fourcc == V4L2_PIX_FMT_GREY &&
+	     ctx->out_fourcc == V4L2_PIX_FMT_NV12) ||
+	    ctx->out_width > ctx->in_width ||
+	    ctx->out_height > ctx->in_height ||
+	    ctx->out_width * 4U < ctx->in_width ||
+	    ctx->out_height * 4U < ctx->in_height) {
+		for (;;) {
+			if (V4L2_TYPE_IS_OUTPUT(q->type))
+				vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+			else
+				vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+			if (!vbuf)
+				break;
+			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
+		}
+		return -EINVAL;
+	}
 	return 0;
 }
 
@@ -901,10 +994,11 @@ static void msc_vb2_stop_streaming(struct vb2_queue *q)
 }
 
 static const struct vb2_ops msc_vb2_ops = {
-	.queue_setup    = msc_vb2_queue_setup,
-	.buf_prepare    = msc_vb2_buf_prepare,
-	.buf_queue      = msc_vb2_buf_queue,
-	.stop_streaming = msc_vb2_stop_streaming,
+	.queue_setup     = msc_vb2_queue_setup,
+	.buf_prepare     = msc_vb2_buf_prepare,
+	.buf_queue       = msc_vb2_buf_queue,
+	.start_streaming = msc_vb2_start_streaming,
+	.stop_streaming  = msc_vb2_stop_streaming,
 };
 
 static int msc_queue_init(void *priv, struct vb2_queue *src_vq,
@@ -977,12 +1071,14 @@ static int msc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.field        = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = is_out ? ctx->in_bytesperline : ctx->out_bytesperline;
 	f->fmt.pix.sizeimage    = is_out ? ctx->in_sizeimage : ctx->out_sizeimage;
-	f->fmt.pix.colorspace   = V4L2_COLORSPACE_SRGB;
+	vpac_get_color(&ctx->color, &f->fmt.pix);
 	return 0;
 }
 
 static int msc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct vpac_msc_ctx *ctx = fh ? container_of(fh, struct vpac_msc_ctx, fh) : NULL;
 	bool is_out = V4L2_TYPE_IS_OUTPUT(f->type);
 	u32 w = clamp_t(u32, f->fmt.pix.width, 32U, MAX_W) & ~1U;
 	u32 h = clamp_t(u32, f->fmt.pix.height, 16U, MAX_H) & ~1U;
@@ -995,6 +1091,15 @@ static int msc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	} else {
 		if (fourcc != V4L2_PIX_FMT_NV12 && fourcc != V4L2_PIX_FMT_GREY)
 			fourcc = V4L2_PIX_FMT_NV12;
+		if (ctx) {
+			u32 min_w = msc_min_dim(ctx->in_width, 32U);
+			u32 min_h = msc_min_dim(ctx->in_height, 16U);
+
+			if (ctx->in_fourcc == V4L2_PIX_FMT_GREY)
+				fourcc = V4L2_PIX_FMT_GREY;
+			w = clamp_t(u32, w, min_w, ctx->in_width) & ~1U;
+			h = clamp_t(u32, h, min_h, ctx->in_height) & ~1U;
+		}
 	}
 
 	f->fmt.pix.width        = w;
@@ -1002,8 +1107,11 @@ static int msc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.pixelformat  = fourcc;
 	f->fmt.pix.field        = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = w;
-	f->fmt.pix.sizeimage    = msc_sizeimage(fourcc, w, h);
-	f->fmt.pix.colorspace   = V4L2_COLORSPACE_SRGB;
+	f->fmt.pix.sizeimage    = msc_sizeimage(fourcc, w, h, !is_out);
+	if (!is_out && ctx)
+		vpac_get_color(&ctx->color, &f->fmt.pix);
+	else if (!f->fmt.pix.colorspace)
+		f->fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
 	return 0;
 }
 
@@ -1011,33 +1119,48 @@ static int msc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 	struct vpac_msc_ctx *ctx;
+	struct vb2_queue *vq;
 	int ret;
 
 	if (!fh)
 		return -EINVAL;
 	ctx = container_of(fh, struct vpac_msc_ctx, fh);
+	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
+	if (vb2_is_busy(vq))
+		return -EBUSY;
+
 	ret = msc_try_fmt(file, priv, f);
 	if (ret)
 		return ret;
 
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
-		ctx->in_fourcc = f->fmt.pix.pixelformat;
-		ctx->in_width  = f->fmt.pix.width;
-		ctx->in_height = f->fmt.pix.height;
-	} else {
-		/* Clamp output dimensions to MSC hardware downscale limits [1/4x .. 1x] */
-		u32 min_w = max_t(u32, 32U, (ctx->in_width + 3U) / 4U);
-		u32 min_h = max_t(u32, 16U, (ctx->in_height + 3U) / 4U);
-		u32 ow = clamp_t(u32, f->fmt.pix.width, min_w, ctx->in_width) & ~1U;
-		u32 oh = clamp_t(u32, f->fmt.pix.height, min_h, ctx->in_height) & ~1U;
+		u32 new_in_w = f->fmt.pix.width;
+		u32 new_in_h = f->fmt.pix.height;
+		u32 new_in_fcc = f->fmt.pix.pixelformat;
+		u32 min_w = msc_min_dim(new_in_w, 32U);
+		u32 min_h = msc_min_dim(new_in_h, 16U);
+		u32 new_out_w = clamp_t(u32, ctx->out_width, min_w, new_in_w) & ~1U;
+		u32 new_out_h = clamp_t(u32, ctx->out_height, min_h, new_in_h) & ~1U;
+		u32 new_out_fcc = (new_in_fcc == V4L2_PIX_FMT_GREY) ?
+				  V4L2_PIX_FMT_GREY : ctx->out_fourcc;
+		struct vb2_queue *cap_vq =
+			v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
 
+		if ((new_out_w != ctx->out_width || new_out_h != ctx->out_height ||
+		     new_out_fcc != ctx->out_fourcc) && vb2_is_busy(cap_vq))
+			return -EBUSY;
+
+		ctx->in_fourcc  = new_in_fcc;
+		vpac_set_color(&ctx->color, &f->fmt.pix);
+		ctx->in_width   = new_in_w;
+		ctx->in_height  = new_in_h;
+		ctx->out_fourcc = new_out_fcc;
+		ctx->out_width  = new_out_w;
+		ctx->out_height = new_out_h;
+	} else {
 		ctx->out_fourcc = f->fmt.pix.pixelformat;
-		ctx->out_width  = ow;
-		ctx->out_height = oh;
-		f->fmt.pix.width        = ow;
-		f->fmt.pix.height       = oh;
-		f->fmt.pix.bytesperline = ow;
-		f->fmt.pix.sizeimage    = msc_sizeimage(ctx->out_fourcc, ow, oh);
+		ctx->out_width  = f->fmt.pix.width;
+		ctx->out_height = f->fmt.pix.height;
 	}
 	msc_update_sizes(ctx);
 	return 0;
@@ -1144,6 +1267,7 @@ static int __init ti_vpac_viss_r5f_init(void)
 {
 	struct vpac_r5f_dev *dev;
 	struct vpac_r5f_shm __iomem *shm;
+	struct device_node *navss_np;
 	u32 magic = 0, state = 0;
 	int ret, i;
 
@@ -1164,6 +1288,21 @@ static int __init ti_vpac_viss_r5f_init(void)
 		goto err_free;
 	}
 	dma_coerce_mask_and_coherent(&dev->pdev->dev, DMA_BIT_MASK(48));
+
+	/*
+	 * NAVSS and the VPAC DRU read memory through the CPU caches. This device has
+	 * no DT node to say so, and with uncached buffers they could pick up old data
+	 * from a stale cache line, so take the DMA setup from NAVSS.
+	 */
+	navss_np = of_find_compatible_node(NULL, NULL, "ti,j721e-navss-main-udmap");
+	if (!navss_np) {
+		ret = -ENODEV;
+		goto err_pdev;
+	}
+	ret = of_dma_configure(&dev->pdev->dev, navss_np, true);
+	of_node_put(navss_np);
+	if (ret)
+		goto err_pdev;
 
 	dev->shm_io = ioremap_wc(VPAC_R5F_SHM_PHYS, VPAC_R5F_SHM_SIZE);
 	if (!dev->shm_io) {

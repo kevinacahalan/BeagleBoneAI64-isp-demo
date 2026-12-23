@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #define MAX_BUFS 6
+#define MAX_BAD_RUN 120
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -184,8 +185,8 @@ static int cap_open(struct cap_dev *c, const char *dev, uint32_t w, uint32_t h,
 	req.count = (uint32_t)nbufs;
 	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	req.memory = V4L2_MEMORY_MMAP;
-	if (xioctl(c->fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
-		perror("cap VIDIOC_REQBUFS");
+	if (xioctl(c->fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2 || req.count > MAX_BUFS) {
+		fprintf(stderr, "cap VIDIOC_REQBUFS failed (count=%u, errno=%d)\n", req.count, errno);
 		return -1;
 	}
 	c->nbufs = (int)req.count;
@@ -253,7 +254,8 @@ static void cap_close(struct cap_dev *c)
 
 struct m2m_sp {
 	int fd;
-	uint32_t in_size, out_size;
+	uint32_t cap_w, cap_h;
+	uint32_t in_size, out_size, last_bytesused;
 	int out_nbufs, cap_nbufs;
 	void *cap_mm[MAX_BUFS];
 	size_t cap_len[MAX_BUFS];
@@ -301,14 +303,16 @@ static int m2m_sp_open(struct m2m_sp *m, const char *dev,
 		perror("m2m S_FMT CAP");
 		return -1;
 	}
+	m->cap_w = fmt.fmt.pix.width;
+	m->cap_h = fmt.fmt.pix.height;
 	m->out_size = fmt.fmt.pix.sizeimage;
 
 	memset(&req, 0, sizeof(req));
 	req.count = (uint32_t)out_nbufs;
 	req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	req.memory = V4L2_MEMORY_DMABUF;
-	if (xioctl(m->fd, VIDIOC_REQBUFS, &req) < 0) {
-		perror("m2m REQBUFS OUT DMABUF");
+	if (xioctl(m->fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0 || req.count > MAX_BUFS) {
+		fprintf(stderr, "m2m REQBUFS OUT DMABUF failed (count=%u, errno=%d)\n", req.count, errno);
 		return -1;
 	}
 	m->out_nbufs = (int)req.count;
@@ -325,6 +329,10 @@ static int m2m_sp_open(struct m2m_sp *m, const char *dev,
 			perror("m2m REQBUFS CAP");
 			return -1;
 		}
+	}
+	if (req.count == 0 || req.count > MAX_BUFS) {
+		fprintf(stderr, "m2m REQBUFS CAP invalid count=%u\n", req.count);
+		return -1;
 	}
 	m->cap_nbufs = (int)req.count;
 
@@ -376,6 +384,7 @@ static int m2m_sp_run(struct m2m_sp *m, int in_idx, int in_dmabuf_fd, int cap_id
 {
 	struct v4l2_buffer ob, cb;
 	struct pollfd pfd;
+	int pr;
 
 	memset(&cb, 0, sizeof(cb));
 	cb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -400,7 +409,11 @@ static int m2m_sp_run(struct m2m_sp *m, int in_idx, int in_dmabuf_fd, int cap_id
 
 	pfd.fd = m->fd;
 	pfd.events = POLLIN | POLLOUT;
-	if (poll(&pfd, 1, 1000) <= 0) {
+	/* Ctrl-C can interrupt this. The frame is already queued, so finish it. */
+	do {
+		pr = poll(&pfd, 1, 1000);
+	} while (pr < 0 && errno == EINTR);
+	if (pr <= 0) {
 		fprintf(stderr, "m2m poll timeout\n");
 		return -1;
 	}
@@ -409,6 +422,12 @@ static int m2m_sp_run(struct m2m_sp *m, int in_idx, int in_dmabuf_fd, int cap_id
 		perror("m2m DQBUF");
 		return -1;
 	}
+	if ((cb.flags & V4L2_BUF_FLAG_ERROR) || (ob.flags & V4L2_BUF_FLAG_ERROR)) {
+		fprintf(stderr, "m2m buffer error flag set (cb=0x%x ob=0x%x)\n",
+			cb.flags, ob.flags);
+		return -1;
+	}
+	m->last_bytesused = cb.bytesused ? cb.bytesused : m->out_size;
 	return 0;
 }
 
@@ -505,8 +524,8 @@ static int vxe_open(struct vxe_enc *v, const char *dev,
 	req.count = (uint32_t)in_nbufs;
 	req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	req.memory = V4L2_MEMORY_DMABUF;
-	if (xioctl(v->fd, VIDIOC_REQBUFS, &req) < 0) {
-		perror("vxe REQBUFS OUT DMABUF");
+	if (xioctl(v->fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0 || req.count > MAX_BUFS) {
+		fprintf(stderr, "vxe REQBUFS OUT DMABUF failed (count=%u, errno=%d)\n", req.count, errno);
 		return -1;
 	}
 	v->in_nbufs = (int)req.count;
@@ -515,8 +534,8 @@ static int vxe_open(struct vxe_enc *v, const char *dev,
 	req.count = (uint32_t)cap_nbufs;
 	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	req.memory = V4L2_MEMORY_MMAP;
-	if (xioctl(v->fd, VIDIOC_REQBUFS, &req) < 0) {
-		perror("vxe REQBUFS CAP");
+	if (xioctl(v->fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0 || req.count > MAX_BUFS) {
+		fprintf(stderr, "vxe REQBUFS CAP failed (count=%u, errno=%d)\n", req.count, errno);
 		return -1;
 	}
 	v->cap_nbufs = (int)req.count;
@@ -668,6 +687,15 @@ struct pipe_ctx {
 	int err;
 };
 
+static void abort_pipeline(struct pipe_ctx *c)
+{
+	c->err = 1;
+	sq_close(&c->viss_free);
+	sq_close(&c->viss_ready);
+	sq_close(&c->msc_free);
+	sq_close(&c->msc_ready);
+}
+
 static void *msc_worker(void *arg)
 {
 	struct pipe_ctx *c = (struct pipe_ctx *)arg;
@@ -681,9 +709,9 @@ static void *msc_worker(void *arg)
 			break;
 		}
 		if (m2m_sp_run(c->msc, vslot, c->viss->cap_dmabuf[vslot], mslot) < 0) {
-			c->err = 1;
 			sq_push(&c->viss_free, vslot);
 			sq_push(&c->msc_free, mslot);
+			abort_pipeline(c);
 			break;
 		}
 		sq_push(&c->viss_free, vslot);
@@ -691,9 +719,17 @@ static void *msc_worker(void *arg)
 		if (c->use_vxe) {
 			sq_push(&c->msc_ready, mslot);
 		} else {
-			if (c->fout)
-				c->total_bytes += fwrite(c->msc->cap_mm[mslot], 1,
-							 c->msc->out_size, c->fout);
+			if (c->fout) {
+				size_t want = c->msc->last_bytesused;
+				size_t got = fwrite(c->msc->cap_mm[mslot], 1, want, c->fout);
+				c->total_bytes += got;
+				if (got != want) {
+					perror("fwrite nv12");
+					sq_push(&c->msc_free, mslot);
+					abort_pipeline(c);
+					break;
+				}
+			}
 			sq_push(&c->msc_free, mslot);
 		}
 	}
@@ -720,12 +756,8 @@ static void *vxe_worker(void *arg)
 			struct pollfd pfd = { .fd = c->vxe->fd, .events = POLLIN | POLLOUT };
 			if (poll(&pfd, 1, 2000) <= 0) {
 				fprintf(stderr, "vxe poll timeout\n");
-				c->err = 1;
 				sq_push(&c->msc_free, mslot);
-				sq_close(&c->viss_free);
-				sq_close(&c->viss_ready);
-				sq_close(&c->msc_free);
-				sq_close(&c->msc_ready);
+				abort_pipeline(c);
 				goto out;
 			}
 			for (;;) {
@@ -735,10 +767,17 @@ static void *vxe_worker(void *arg)
 				vcb.length = 1; vcb.m.planes = &cpl;
 				if (xioctl(c->vxe->fd, VIDIOC_DQBUF, &vcb) < 0)
 					break;
-				if (cpl.bytesused > 0) {
+				if (vcb.flags & V4L2_BUF_FLAG_ERROR) {
+					fprintf(stderr, "vxe CAP buffer error\n");
+					abort_pipeline(c);
+				} else if (cpl.bytesused > 0) {
 					c->total_bytes += cpl.bytesused;
-					if (c->fout)
-						fwrite(c->vxe->cap_mm[vcb.index], 1, cpl.bytesused, c->fout);
+					if (c->fout &&
+					    fwrite(c->vxe->cap_mm[vcb.index], 1,
+						   cpl.bytesused, c->fout) != cpl.bytesused) {
+						perror("fwrite h264");
+						abort_pipeline(c);
+					}
 					c->enc_frames++;
 				}
 				xioctl(c->vxe->fd, VIDIOC_QBUF, &vcb);
@@ -750,8 +789,16 @@ static void *vxe_worker(void *arg)
 				vob.length = 1; vob.m.planes = &opl;
 				if (xioctl(c->vxe->fd, VIDIOC_DQBUF, &vob) < 0)
 					break;
+				if (vob.flags & V4L2_BUF_FLAG_ERROR) {
+					fprintf(stderr, "vxe OUT buffer error\n");
+					abort_pipeline(c);
+				}
 				in_flight--;
 				sq_push(&c->msc_free, (int)vob.index);
+			}
+			if (c->err) {
+				sq_push(&c->msc_free, mslot);
+				goto out;
 			}
 		}
 
@@ -769,8 +816,8 @@ static void *vxe_worker(void *arg)
 		opl.length = c->vxe->in_size;
 		if (xioctl(c->vxe->fd, VIDIOC_QBUF, &vob) < 0) {
 			perror("vxe QBUF OUT");
-			c->err = 1;
 			sq_push(&c->msc_free, mslot);
+			abort_pipeline(c);
 			break;
 		}
 		in_flight++;
@@ -778,12 +825,15 @@ static void *vxe_worker(void *arg)
 
 out:
 	/* Drain remaining in-flight VXE frames */
-	while (in_flight > 0 || c->enc_frames < c->msc_frames) {
+	while (in_flight > 0 || (!c->err && c->enc_frames < c->msc_frames)) {
 		struct v4l2_buffer vob, vcb;
 		struct v4l2_plane opl, cpl;
 		struct pollfd pfd = { .fd = c->vxe->fd, .events = POLLIN | POLLOUT };
-		if (poll(&pfd, 1, 1000) <= 0)
+		if (poll(&pfd, 1, 1000) <= 0) {
+			if (in_flight > 0)
+				c->err = 1;
 			break;
+		}
 		for (;;) {
 			memset(&vcb, 0, sizeof(vcb)); memset(&cpl, 0, sizeof(cpl));
 			vcb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -791,10 +841,16 @@ out:
 			vcb.length = 1; vcb.m.planes = &cpl;
 			if (xioctl(c->vxe->fd, VIDIOC_DQBUF, &vcb) < 0)
 				break;
-			if (cpl.bytesused > 0) {
+			if (vcb.flags & V4L2_BUF_FLAG_ERROR) {
+				c->err = 1;
+			} else if (cpl.bytesused > 0) {
 				c->total_bytes += cpl.bytesused;
-				if (c->fout)
-					fwrite(c->vxe->cap_mm[vcb.index], 1, cpl.bytesused, c->fout);
+				if (c->fout &&
+				    fwrite(c->vxe->cap_mm[vcb.index], 1,
+					   cpl.bytesused, c->fout) != cpl.bytesused) {
+					perror("fwrite h264");
+					c->err = 1;
+				}
 				c->enc_frames++;
 			}
 			xioctl(c->vxe->fd, VIDIOC_QBUF, &vcb);
@@ -809,7 +865,7 @@ out:
 			in_flight--;
 			sq_push(&c->msc_free, (int)vob.index);
 		}
-		if (in_flight <= 0 && c->enc_frames >= c->msc_frames)
+		if (in_flight <= 0 && (c->err || c->enc_frames >= c->msc_frames))
 			break;
 	}
 	return NULL;
@@ -858,8 +914,15 @@ int main(int argc, char **argv)
 		}
 	}
 
-	signal(SIGINT, on_sig);
-	signal(SIGTERM, on_sig);
+	{
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = on_sig;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0; /* no SA_RESTART so SIGINT/SIGTERM interrupts blocking ioctls */
+		sigaction(SIGINT, &sa, NULL);
+		sigaction(SIGTERM, &sa, NULL);
+	}
 
 	if (!cap_path) {
 		if (find_csi_cap_dev(auto_cap_path, sizeof(auto_cap_path)) == 0) {
@@ -933,6 +996,9 @@ int main(int argc, char **argv)
 			cap_close(&cap);
 			return 1;
 		}
+		/* Propagate actual driver-negotiated MSC dimensions downstream */
+		msc_w = msc.cap_w;
+		msc_h = msc.cap_h;
 	}
 	if (use_vxe) {
 		if (vxe_open(&vxe, vxe_dev, msc_w, msc_h, fps, bitrate, msc_slots, 4) < 0) {
@@ -948,6 +1014,10 @@ int main(int argc, char **argv)
 		fout = fopen(out_path, "wb");
 		if (!fout) {
 			perror(out_path);
+			vxe_close(&vxe);
+			m2m_sp_close(&msc);
+			m2m_sp_close(&viss);
+			cap_close(&cap);
 			return 1;
 		}
 	}
@@ -975,64 +1045,144 @@ int main(int argc, char **argv)
 		sq_init(&pc.msc_ready, msc_slots);
 		for (int i = 0; i < viss_slots; i++) sq_push(&pc.viss_free, i);
 		for (int i = 0; i < msc_slots; i++)  sq_push(&pc.msc_free, i);
+
+		/*
+		 * Only the main thread takes SIGINT/SIGTERM. The workers drain
+		 * normally, so Ctrl-C still writes every captured frame.
+		 */
+		sigset_t block, prev;
+		sigemptyset(&block);
+		sigaddset(&block, SIGINT);
+		sigaddset(&block, SIGTERM);
+		pthread_sigmask(SIG_BLOCK, &block, &prev);
 		pthread_create(&th_msc, NULL, msc_worker, &pc);
 		if (use_vxe)
 			pthread_create(&th_vxe, NULL, vxe_worker, &pc);
+		pthread_sigmask(SIG_SETMASK, &prev, NULL);
 	}
 
-	int frames = 0, drops = 0;
+	int frames = 0;
+	/* CSI2RX counts completed buffers, so this misses frames the sensor sent
+	 * while no buffer was queued. Compare fps with the sensor rate for those. */
+	int seq_gaps = 0;
+	int bad_frames = 0, bad_run = 0;
 	uint32_t last_seq = 0;
 	bool has_seq = false;
 	uint64_t direct_bytes = 0;
 	double t0 = 0.0, t_last = 0.0;
 
 	while (!g_stop && !pc.err && frames < target_frames) {
+		struct pollfd pfd = { .fd = cap.fd, .events = POLLIN };
 		struct v4l2_buffer cb;
+		int pr = poll(&pfd, 1, 2000);
+		if (pr < 0) {
+			if (errno == EINTR && g_stop)
+				break;
+			perror("cap poll");
+			pc.err = 1;
+			break;
+		}
+		if (pr == 0) {
+			fprintf(stderr, "cap poll timeout\n");
+			pc.err = 1;
+			break;
+		}
+
 		memset(&cb, 0, sizeof(cb));
 		cb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 		cb.memory = V4L2_MEMORY_MMAP;
 		if (xioctl(cap.fd, VIDIOC_DQBUF, &cb) < 0) {
-			perror("cap DQBUF");
+			if (!g_stop) {
+				perror("cap DQBUF");
+				pc.err = 1;
+			}
 			break;
 		}
+		if (cb.flags & V4L2_BUF_FLAG_ERROR) {
+			/* CSI2RX flags the first frame after it ran out of buffers,
+			 * because it may be partial. Skip it and carry on. */
+			bad_frames++;
+			last_seq = cb.sequence;
+			has_seq = true;
+			if (++bad_run > MAX_BAD_RUN) {
+				fprintf(stderr, "cap: %d damaged frames in a row\n", bad_run);
+				pc.err = 1;
+				break;
+			}
+			if (xioctl(cap.fd, VIDIOC_QBUF, &cb) < 0) {
+				perror("cap QBUF");
+				pc.err = 1;
+				break;
+			}
+			continue;
+		}
+		bad_run = 0;
 		if (frames == 0)
 			t0 = now_s();
 		t_last = now_s();
 
 		if (has_seq && cb.sequence != last_seq + 1)
-			drops += (int)(cb.sequence - last_seq - 1);
+			seq_gaps += (int)(cb.sequence - last_seq - 1);
 		last_seq = cb.sequence;
 		has_seq = true;
 
 		int idx = (int)cb.index;
 		if (!use_viss) {
-			if (fout)
-				direct_bytes += fwrite(cap.mm[idx], 1, cb.bytesused, fout);
+			if (fout) {
+				size_t got = fwrite(cap.mm[idx], 1, cb.bytesused, fout);
+				direct_bytes += got;
+				if (got != cb.bytesused) {
+					perror("fwrite raw");
+					pc.err = 1;
+					xioctl(cap.fd, VIDIOC_QBUF, &cb);
+					break;
+				}
+			}
 		} else if (!use_msc) {
-			if (m2m_sp_run(&viss, idx, cap.dmabuf_fd[idx], 0) < 0)
+			if (m2m_sp_run(&viss, idx, cap.dmabuf_fd[idx], 0) < 0) {
+				pc.err = 1;
+				xioctl(cap.fd, VIDIOC_QBUF, &cb);
 				break;
-			if (fout)
-				direct_bytes += fwrite(viss.cap_mm[0], 1, viss.out_size, fout);
+			}
+			if (fout) {
+				size_t want = viss.last_bytesused;
+				size_t got = fwrite(viss.cap_mm[0], 1, want, fout);
+				direct_bytes += got;
+				if (got != want) {
+					perror("fwrite nv16");
+					pc.err = 1;
+					xioctl(cap.fd, VIDIOC_QBUF, &cb);
+					break;
+				}
+			}
 		} else {
 			int vslot = sq_pop(&pc.viss_free);
 			if (vslot < 0)
 				break;
 			if (m2m_sp_run(&viss, idx, cap.dmabuf_fd[idx], vslot) < 0) {
 				sq_push(&pc.viss_free, vslot);
+				abort_pipeline(&pc);
+				xioctl(cap.fd, VIDIOC_QBUF, &cb);
 				break;
 			}
 			sq_push(&pc.viss_ready, vslot);
 		}
 
 		if (xioctl(cap.fd, VIDIOC_QBUF, &cb) < 0) {
-			perror("cap QBUF");
+			if (!g_stop) {
+				perror("cap QBUF");
+				pc.err = 1;
+			}
 			break;
 		}
 		frames++;
 	}
 
 	if (use_msc) {
-		sq_close(&pc.viss_ready);
+		if (pc.err)
+			abort_pipeline(&pc);
+		else
+			sq_close(&pc.viss_ready);
 		pthread_join(th_msc, NULL);
 		if (use_vxe)
 			pthread_join(th_vxe, NULL);
@@ -1042,13 +1192,15 @@ int main(int argc, char **argv)
 	uint64_t total_bytes = use_msc ? pc.total_bytes : direct_bytes;
 	double dt = (frames > 1) ? (t_last - t0) : 0.0;
 	double measured_fps = (dt > 0.0) ? ((double)(frames - 1) / dt) : 0.0;
-	printf("Done: frames=%d msc_frames=%d enc_frames=%d drops=%d dt=%.3fs fps=%.2f bytes=%llu (%.2f Mbps)\n",
-	       frames, pc.msc_frames, pc.enc_frames, drops, dt, measured_fps,
+	printf("Done: frames=%d msc_frames=%d enc_frames=%d seq_gaps=%d bad_frames=%d dt=%.3fs fps=%.2f bytes=%llu (%.2f Mbps)\n",
+	       frames, pc.msc_frames, pc.enc_frames, seq_gaps, bad_frames, dt, measured_fps,
 	       (unsigned long long)total_bytes,
 	       (dt > 0.0) ? ((double)total_bytes * 8.0 / dt / 1e6) : 0.0);
 
-	if (fout)
-		fclose(fout);
+	if (fout && fclose(fout) != 0) {
+		perror("fclose");
+		pc.err = 1;
+	}
 	vxe_close(&vxe);
 	m2m_sp_close(&msc);
 	m2m_sp_close(&viss);

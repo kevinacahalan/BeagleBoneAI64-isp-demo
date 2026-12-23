@@ -27,6 +27,7 @@
 
 #define VPAC_R5F_CMD_NOP       0U
 #define VPAC_R5F_CMD_FRAME     1U
+#define VPAC_R5F_STATUS_STUCK 3U /* recovery failed: engine needs a reboot */
 #define VPAC_R5F_CMD_SHUTDOWN  2U
 #define VPAC_R5F_CMD_MSC       3U
 

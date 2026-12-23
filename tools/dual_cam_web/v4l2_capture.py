@@ -11,6 +11,7 @@ import os
 import re
 import select
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -51,6 +52,7 @@ def v4l2_fourcc(a: str, b: str, c: str, d: str) -> int:
 
 V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_MEMORY_MMAP = 1
+V4L2_BUF_FLAG_ERROR = 0x0040
 V4L2_FIELD_NONE = 1
 
 
@@ -415,6 +417,7 @@ class V4L2MmapCapture:
         self.bytesperline: int = 0
         self.sizeimage: int = 0
         self._streaming = False
+        self.bad_frames = 0
 
     def open_and_start(self) -> None:
         self.fd = os.open(self.video_dev, os.O_RDWR | os.O_NONBLOCK)
@@ -478,17 +481,24 @@ class V4L2MmapCapture:
         """Dequeue a buffer without copying; caller MUST call release_frame(idx)."""
         if not self._streaming:
             return None
-        r, _, _ = select.select([self.fd], [], [], timeout_s)
-        if not r:
-            return None
+        deadline = time.monotonic() + timeout_s
+        while True:
+            r, _, _ = select.select([self.fd], [], [], max(0.0, deadline - time.monotonic()))
+            if not r:
+                return None
 
-        buf = v4l2_buffer()
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
-        buf.memory = V4L2_MEMORY_MMAP
-        try:
-            fcntl.ioctl(self.fd, VIDIOC_DQBUF, buf)
-        except BlockingIOError:
-            return None
+            buf = v4l2_buffer()
+            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+            buf.memory = V4L2_MEMORY_MMAP
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_DQBUF, buf)
+            except BlockingIOError:
+                return None
+            if not buf.flags & V4L2_BUF_FLAG_ERROR:
+                break
+            # CSI2RX flags the first frame after it ran out of buffers: it may be partial
+            self.bad_frames += 1
+            self.release_frame(int(buf.index))
 
         idx = int(buf.index)
         nbytes = int(buf.bytesused) or self.sizeimage

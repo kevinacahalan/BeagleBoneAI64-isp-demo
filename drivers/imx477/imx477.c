@@ -37,6 +37,7 @@ MODULE_PARM_DESC(dpc_enable, "Enable on-sensor DPC");
 #define IMX477_MODE_STREAMING		0x01
 
 #define IMX477_REG_ORIENTATION		CCI_REG8(0x0101)
+#define IMX477_REG_SW_RESET		CCI_REG8(0x0103)
 #define IMX477_REG_GROUP_HOLD		CCI_REG8(0x0104)
 
 #define IMX477_REG_CSI_DT_FMT_H		CCI_REG8(0x0112)
@@ -1233,6 +1234,7 @@ struct imx477 {
 	u32 fmt_code;
 
 	bool common_regs_written;
+	bool streaming;
 	unsigned int long_exp_shift;
 	const struct imx477_compatible_data *compatible_data;
 };
@@ -1356,8 +1358,8 @@ static void imx477_set_framing_limits(struct imx477 *imx477)
 
 	hblank_min = (unsigned int)line_length_min - mode->width;
 	__v4l2_ctrl_modify_range(imx477->hblank, hblank_min,
-				 IMX477_LINE_LENGTH_MAX - mode->width,
-				 1, hblank_min);
+				 (IMX477_LINE_LENGTH_MAX - mode->width) & ~3U,
+				 4, hblank_min);
 	__v4l2_ctrl_s_ctrl(imx477->hblank, hblank_min);
 }
 
@@ -1496,6 +1498,9 @@ static int imx477_set_pad_format(struct v4l2_subdev *sd,
 	const struct imx477_mode *mode;
 	u32 code = imx477_get_format_code(imx477, fmt->format.code);
 
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && imx477->streaming)
+		return -EBUSY;
+
 	mode = v4l2_find_nearest_size(supported_modes,
 				      ARRAY_SIZE(supported_modes),
 				      width, height,
@@ -1580,11 +1585,26 @@ static int imx477_enable_streams(struct v4l2_subdev *sd,
 		return ret;
 
 	/*
-	 * Re-apply common registers on power-up or whenever switching modes
-	 * (e.g. leaving 1332x990 which overrides several common registers).
+	 * Reset sensor to factory register defaults when switching modes while
+	 * still powered (within 5 s autosuspend), because high-speed cropped
+	 * modes (1348x750, 1332x990) override tuning registers (0x420b,
+	 * 0x990c..0x9958, 0x9a48..0x9a4b, 0xe013) not covered by mode_common_regs.
 	 */
-	if (!imx477->common_regs_written ||
+	if (imx477->common_regs_written &&
 	    imx477->last_streamed_mode != imx477->mode) {
+		if (imx477->reset_gpio) {
+			gpiod_set_value_cansleep(imx477->reset_gpio, 0);
+			usleep_range(1000, 2000);
+			gpiod_set_value_cansleep(imx477->reset_gpio, 1);
+		} else {
+			cci_write(imx477->regmap, IMX477_REG_SW_RESET, 0x01, NULL);
+		}
+		usleep_range(IMX477_XCLR_MIN_DELAY_US,
+			     IMX477_XCLR_MIN_DELAY_US + IMX477_XCLR_DELAY_RANGE_US);
+		imx477->common_regs_written = false;
+	}
+
+	if (!imx477->common_regs_written) {
 		ret = cci_multi_reg_write(imx477->regmap, mode_common_regs,
 					  ARRAY_SIZE(mode_common_regs), NULL);
 
@@ -1661,6 +1681,7 @@ static int imx477_enable_streams(struct v4l2_subdev *sd,
 	}
 
 	imx477->last_streamed_mode = imx477->mode;
+	imx477->streaming = true;
 	__v4l2_ctrl_grab(imx477->vflip, true);
 	__v4l2_ctrl_grab(imx477->hflip, true);
 	return 0;
@@ -1682,6 +1703,7 @@ static int imx477_disable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		dev_err(imx477->dev, "failed to stop streaming: %d\n", ret);
 
+	imx477->streaming = false;
 	__v4l2_ctrl_grab(imx477->vflip, false);
 	__v4l2_ctrl_grab(imx477->hflip, false);
 
@@ -1813,7 +1835,7 @@ static int imx477_init_controls(struct imx477 *imx477)
 					   V4L2_CID_VBLANK, IMX477_VBLANK_MIN,
 					   0xffff, 1, IMX477_VBLANK_MIN);
 	imx477->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx477_ctrl_ops,
-					   V4L2_CID_HBLANK, 0, 0xffff, 1, 0);
+					   V4L2_CID_HBLANK, 0, 0xfff0, 4, 0);
 	imx477->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx477_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
 					     IMX477_EXPOSURE_MIN,

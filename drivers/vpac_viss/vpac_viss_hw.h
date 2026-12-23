@@ -12,6 +12,7 @@
 
 #ifdef __KERNEL__
 #include <linux/types.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/string.h>
 typedef u8  viss_u8;
@@ -28,6 +29,13 @@ static inline viss_u32 viss_rd32(viss_iomem_t base, viss_u32 off)
 static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 {
 	writel(val, base + off);
+}
+static inline void viss_udelay(viss_u32 us)
+{
+	if (us >= 10U)
+		usleep_range(us, us * 2U);
+	else
+		udelay(us);
 }
 #else
 #include <stdint.h>
@@ -49,6 +57,7 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 {
 	*(volatile uint32_t *)(base + off) = val;
 }
+void viss_udelay(viss_u32 us); /* provided by the firmware */
 #endif
 
 /* Physical addresses on J721E / TDA4VM */
@@ -116,6 +125,9 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define HTS_DMA243_C0        0x2200U
 #define HTS_DMA304_SCH       0x2344U
 #define HTS_DMA304_C0        0x2354U
+
+/* DRU channel progress, offset from VPAC0_DRU1_PHYS: lines (31:16) and wraps (47:32) left */
+#define DRU_CHRT_STATUS_CNT(ch) (0x60018U + (viss_u32)(ch) * 0x100U)
 
 /* SL2 circular line-buffer layout (within 512 KB VPAC0_SL2: 0x00000..0x80000)
  * VISS0 (PIPE0) and MSC0 (PIPE1) use strictly non-overlapping SL2 partitions so
@@ -302,6 +314,8 @@ struct vpac_viss_hw_cache {
 	viss_u16 lsc_height;
 	viss_u8  nsf4_strength;
 	viss_u8  glbce_strength;
+	viss_u16 glbce_width;
+	viss_u16 glbce_height;
 	viss_u8  ee_strength;
 	viss_u8  gamma_enable;
 	viss_u16 gamma_centi;
@@ -402,5 +416,17 @@ static inline int vpac_viss_hw_is_idle(viss_iomem_t hts)
 {
 	return (viss_rd32(hts, HTS_PIPE0_CTL) == 0U);
 }
+
+#define VPAC_ENGINE_VISS 0U
+#define VPAC_ENGINE_MSC  1U
+
+/*
+ * Recover one engine after a frame timed out. Returns 0 when it is ready for
+ * the next frame, or -1 when it is stuck and must not be started again.
+ * desc[i] and utc_ch[i] describe the num_ch channels the frame used.
+ */
+int vpac_hw_recover(viss_u32 engine, viss_iomem_t core, viss_iomem_t hts,
+		    viss_iomem_t dru, const struct vpac_trpd *desc,
+		    const viss_u16 *utc_ch, viss_u32 num_ch);
 
 #endif /* VPAC_VISS_HW_H */

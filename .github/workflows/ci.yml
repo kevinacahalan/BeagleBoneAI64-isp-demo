@@ -18,13 +18,21 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             device-tree-compiler \
             gcc-arm-none-eabi \
-            libnewlib-arm-none-eabi
+            libnewlib-arm-none-eabi \
+            libjpeg-dev
 
       - name: Compile dual CSI device-tree overlays
         run: |
           make -C platform/beagle-linux/overlays clean all
           test -f platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi0-imx219.dtbo
           test -f platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi1-vd66gy.dtbo
+          test -f platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi1-imx477.dtbo
+          test -f platform/beagle-linux/overlays/k3-j721e-beagleboneai64-vxe384.dtbo
+
+      - name: Compile userspace recorder and JPEG helper
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -pthread tools/vpac_isp/ai64_capture.c -o /tmp/ai64-capture
+          gcc -O2 -Wall -shared -fPIC tools/dual_cam_web/fastjpeg.c -ljpeg -o /tmp/libfastjpeg.so
 
       - name: Compile bare-metal Cortex-R5F VPAC0/VISS0+MSC0 firmware
         run: |

@@ -377,7 +377,15 @@ static int tisci_psil_write(uint16_t thrd, uint16_t taddr, uint32_t val)
 	return (resp.flags & TISCI_FLAG_ACK) ? 0 : -14;
 }
 
-static void utc_teardown_ch(uint16_t echan, uint16_t utc_ch, uint16_t psil_thrd)
+static void drain_ring(uint16_t ring_idx)
+{
+	uint32_t occ = rd32(RING_RT(ring_idx) + RING_RT_OCC) & 0x1fffffU;
+	if (occ)
+		wr32(RING_RT(ring_idx) + RING_RT_DB, (uint32_t)(-(int32_t)occ));
+}
+
+static void utc_teardown_ch(uint16_t echan, uint16_t utc_ch,
+			    uint16_t cq_ring, uint16_t psil_thrd)
 {
 	uint32_t i;
 
@@ -390,6 +398,66 @@ static void utc_teardown_ch(uint16_t echan, uint16_t utc_ch, uint16_t psil_thrd)
 	wr32(TCHAN_RT(echan) + TCHAN_RT_CTL, 0U);
 	tisci_psil_write(psil_thrd, PSILCFG_REG_RT_ENABLE, 0U);
 	tisci_psil_write(psil_thrd, PSILCFG_REG_ENABLE, 0U);
+	drain_ring(echan);
+	drain_ring(cq_ring);
+}
+
+static int utc_setup_ch(struct r5f_dma_mem *dma, uint32_t c,
+			uint16_t echan, uint16_t utc_ch,
+			uint16_t cq_ring, uint16_t psil_thrd,
+			uint32_t *tx_widx_out)
+{
+	int ret;
+
+	/* Writing CHNRT_* on a channel that is still enabled raises a bus error */
+	if (rd64(DRU1_CHRT_CTL(utc_ch)) & (1ULL << 31))
+		utc_teardown_ch(echan, utc_ch, cq_ring, psil_thrd);
+	if (rd64(DRU1_CHRT_CTL(utc_ch)) & (1ULL << 31))
+		return -16;
+
+	wr64(DRU1_CHNRT_CFG(utc_ch), (1ULL << 19)); /* PSI-L owner */
+	wr64(DRU1_CHNRT_CHOES0(utc_ch), 0ULL);
+	wr64(DRU1_CHNRT_SCHED(utc_ch), 0ULL);
+	(void)rd64(DRU1_CHNRT_CFG(utc_ch));
+
+	ret = tisci_ring_cfg(echan, (uint32_t)(uintptr_t)&dma->tx_ring[c]);
+	if (ret) return ret;
+	ret = tisci_ring_cfg(cq_ring, (uint32_t)(uintptr_t)&dma->cq_ring[c]);
+	if (ret) return ret;
+	ret = tisci_udmap_tx_cfg(echan, cq_ring);
+	if (ret) return ret;
+	ret = tisci_psil_write(psil_thrd, PSILCFG_REG_ENABLE, (1U << 31));
+	if (ret) return ret;
+	ret = tisci_psil_write(psil_thrd, PSILCFG_REG_RT_ENABLE, (1U << 31));
+	if (ret) return ret;
+	wr32(TCHAN_RT(echan) + TCHAN_RT_CTL, (1U << 31));
+	*tx_widx_out = 0U;
+	return 0;
+}
+
+void viss_udelay(viss_u32 us)
+{
+	delay_us(us);
+}
+
+/* Bring one engine back after a frame timeout; returns nonzero if it is stuck */
+static uint32_t recover_hw(uint32_t engine, const struct r5f_dma_mem *dma,
+			   const uint16_t ch_utc[NUM_CH], const uint16_t ch_cq[NUM_CH],
+			   uint32_t first_ch, uint32_t num_ch)
+{
+	uint32_t c;
+
+	if (vpac_hw_recover(engine,
+			    (viss_iomem_t)((engine == VPAC_ENGINE_VISS) ?
+					   VPAC0_VISS_PHYS : VPAC0_MSC_PHYS),
+			    (viss_iomem_t)VPAC0_HTS_PHYS, (viss_iomem_t)VPAC0_DRU1_PHYS,
+			    &dma->desc[first_ch], &ch_utc[first_ch], num_ch) != 0)
+		return 1U;
+	/* Completing the transfers also queued their completions */
+	delay_us(100U);
+	for (c = first_ch; c < first_ch + num_ch; c++)
+		drain_ring(ch_cq[c]);
+	return 0U;
 }
 
 static void start_msc_pass(struct r5f_dma_mem *dma,
@@ -500,35 +568,10 @@ int main(void)
 	wr64(DRU1_QUEUE_CFG(0U), (4ULL << 16));
 
 	for (c = 0U; c < NUM_CH; c++) {
-		if (rd64(DRU1_CHRT_CTL(ch_utc[c])) & (1ULL << 31))
-			utc_teardown_ch(ch_echan[c], ch_utc[c], ch_psil[c]);
-
-		wr64(DRU1_CHNRT_CFG(ch_utc[c]), (1ULL << 19)); /* PSI-L owner */
-		wr64(DRU1_CHNRT_CHOES0(ch_utc[c]), 0ULL);
-		wr64(DRU1_CHNRT_SCHED(ch_utc[c]), 0ULL);
-		(void)rd64(DRU1_CHNRT_CFG(ch_utc[c]));
-
 		shm->init_step = 10U + c * 10U;
-		ret = tisci_ring_cfg(ch_echan[c], (uint32_t)(uintptr_t)&dma->tx_ring[c]);
+		ret = utc_setup_ch(dma, c, ch_echan[c], ch_utc[c],
+				   ch_cq[c], ch_psil[c], &tx_widx[c]);
 		if (ret) { shm->init_err = ret; shm->state = VPAC_R5F_STATE_ERROR; return ret; }
-
-		shm->init_step = 11U + c * 10U;
-		ret = tisci_ring_cfg(ch_cq[c], (uint32_t)(uintptr_t)&dma->cq_ring[c]);
-		if (ret) { shm->init_err = ret; shm->state = VPAC_R5F_STATE_ERROR; return ret; }
-
-		shm->init_step = 12U + c * 10U;
-		ret = tisci_udmap_tx_cfg(ch_echan[c], ch_cq[c]);
-		if (ret) { shm->init_err = ret; shm->state = VPAC_R5F_STATE_ERROR; return ret; }
-
-		shm->init_step = 13U + c * 10U;
-		ret = tisci_psil_write(ch_psil[c], PSILCFG_REG_ENABLE, (1U << 31));
-		if (ret) { shm->init_err = ret; shm->state = VPAC_R5F_STATE_ERROR; return ret; }
-
-		shm->init_step = 14U + c * 10U;
-		ret = tisci_psil_write(ch_psil[c], PSILCFG_REG_RT_ENABLE, (1U << 31));
-		if (ret) { shm->init_err = ret; shm->state = VPAC_R5F_STATE_ERROR; return ret; }
-
-		wr32(TCHAN_RT(ch_echan[c]) + TCHAN_RT_CTL, (1U << 31));
 	}
 
 	shm->utc_in_ch      = ch_utc[CH_VISS_IN];
@@ -558,6 +601,7 @@ int main(void)
 	 * Both hardware engines own disjoint SL2 regions and UTC1 channels so
 	 * frame N can run in VISS0 while frame N-1 scales in MSC0 simultaneously.
 	 */
+	uint32_t viss_dead = 0U, msc_dead = 0U; /* recovery failed: needs a reboot */
 	uint32_t viss_busy = 0U, viss_seq = 0U, viss_cyc0 = 0U;
 	uint32_t viss_is_semi = 0U, viss_n_ch = 2U;
 
@@ -572,8 +616,14 @@ int main(void)
 		if (rd32(R5F_MBOX_RX_STATUS) & 0x7FU) {
 			uint32_t mbox_msg = rd32(R5F_MBOX_RX_MSG);
 			if (mbox_msg == RP_MBOX_SHUTDOWN) {
+				if (viss_busy)
+					(void)recover_hw(VPAC_ENGINE_VISS, dma, ch_utc, ch_cq,
+							 CH_VISS_IN, viss_n_ch);
+				if (msc_stage != 0U)
+					(void)recover_hw(VPAC_ENGINE_MSC, dma, ch_utc, ch_cq,
+							 CH_MSC_IN, 2U);
 				for (c = 0U; c < NUM_CH; c++)
-					utc_teardown_ch(ch_echan[c], ch_utc[c], ch_psil[c]);
+					utc_teardown_ch(ch_echan[c], ch_utc[c], ch_cq[c], ch_psil[c]);
 				if (vpac_viss_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS) &&
 				    vpac_msc_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS))
 					tisci_set_device(VPAC0_DEV_ID, 0U); /* AUTO_OFF */
@@ -595,7 +645,7 @@ int main(void)
 				if (shm->cmd == VPAC_R5F_CMD_SHUTDOWN) {
 					if (msc_stage == 0U) {
 						for (c = 0U; c < NUM_CH; c++)
-							utc_teardown_ch(ch_echan[c], ch_utc[c], ch_psil[c]);
+							utc_teardown_ch(ch_echan[c], ch_utc[c], ch_cq[c], ch_psil[c]);
 						if (vpac_viss_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS) &&
 						    vpac_msc_hw_is_idle((viss_iomem_t)VPAC0_HTS_PHYS))
 							tisci_set_device(VPAC0_DEV_ID, 0U);
@@ -616,6 +666,12 @@ int main(void)
 						}
 						break;
 					}
+				} else if (shm->cmd == VPAC_R5F_CMD_FRAME && viss_dead) {
+					shm->status = VPAC_R5F_STATUS_STUCK;
+					shm->frames_err++;
+					dmb();
+					shm->ack_seq = seq;
+					dsb();
 				} else if (shm->cmd == VPAC_R5F_CMD_FRAME) {
 					struct vpac_viss_params p;
 					uint64_t src_pa = shm->src_pa;
@@ -698,6 +754,10 @@ int main(void)
 				} else {
 					shm->status = done ? 2U : 1U;
 					shm->frames_err++;
+					/* Finish the DMA before Linux gets its buffers back */
+					viss_dead = recover_hw(VPAC_ENGINE_VISS, dma, ch_utc,
+							       ch_cq, CH_VISS_IN, viss_n_ch);
+					hw_cache.valid = 0U;
 				}
 				dmb();
 				shm->ack_seq = viss_seq;
@@ -709,7 +769,12 @@ int main(void)
 		/* ---- Channel 1: MSC0 (PIPE1) start / poll (concurrent with VISS0) ---- */
 		if (msc_stage == 0U) {
 			uint32_t mseq = shm->msc_cmd_seq;
-			if (mseq != shm->msc_ack_seq) {
+			if (mseq != shm->msc_ack_seq && msc_dead) {
+				shm->msc_status = VPAC_R5F_STATUS_STUCK;
+				dmb();
+				shm->msc_ack_seq = mseq;
+				dsb();
+			} else if (mseq != shm->msc_ack_seq) {
 				dmb();
 				msc_src_pa = shm->msc_src_pa;
 				msc_dst_pa = shm->msc_dst_pa;
@@ -774,6 +839,9 @@ int main(void)
 					shm->msc_hw_us        = (msc_stage == 2U) ? (msc_us0 + us_now) : us_now;
 					shm->msc_pipe1_status = viss_rd32((viss_iomem_t)VPAC0_HTS_PHYS, HTS_PIPE1_CTL);
 					shm->msc_status       = (uint32_t)st;
+					if (st != 0)
+						msc_dead = recover_hw(VPAC_ENGINE_MSC, dma, ch_utc,
+								      ch_cq, CH_MSC_IN, 2U);
 					dmb();
 					shm->msc_ack_seq = msc_seq;
 					dsb();

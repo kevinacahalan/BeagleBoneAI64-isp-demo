@@ -1,5 +1,37 @@
+From: BeagleBoneAI64-isp-demo <dev@beagleboneai64.local>
+Subject: [PATCH] vxe-enc: Linux 7.3 API compat, 2-deep pipeline, safe teardown & 2048x2048 cap
+
+Fixes for running TI's Imagination VXE384MP2 (img-vxe-vxd) H.264 encoder
+driver on Linux 7.3+ (J721E / TDA4VM / BeagleBone AI-64):
+
+1. Linux 6.13/6.17/6.19/7.2 API compatibility (remove callback, v4l2_fh_add/del,
+   v4l2_m2m_buf_copy_metadata, strscpy, timer_delete_sync).
+2. Enforce J721E VXE384MP2 silicon resolution ceiling (2048x2048) and check
+   topaz_stream_create() return value (cleaning up partial context on failure)
+   plus vb2_is_busy() guard in vxe_s_fmt().
+3. Keep slices_per_picture=1 with alternating base_pipe (0/1) for concurrent
+   dual-camera encoding; reorder VXE_CB_SRC_FRAME_RELEASE before
+   VXE_CB_CODED_BUFF_READY to enable 2-deep pipelining (~58 fps @ 1080p).
+4. Teardown & abort safety:
+   - Wait for in-flight frames (frames_encoding == 0, 500 ms timeout) in
+     vxe_stop_streaming() before releasing buffers.
+   - Abort hardware stream (topazdd_destroy_stream_ctx / MTX_CMDID_ABORT)
+     BEFORE freeing stream MMU buffers in topaz_video_destroy_context().
+   - Prevent a permanent v4l2_m2m_cancel_job() hang with a job_abort() watchdog.
+     device_run() finishes the job itself if it could not submit anything.
+   - If the encoder wedges or rejects a frame, abort the firmware stream
+     (topaz_stream_abort) before returning its buffers; S_FMT starts a new one.
+   - Reject REQBUFS before both formats are set (NULL stream dereference).
+   - Fix rmmod vxe-enc crash: unregister video_device/m2m/v4l2_device, detach
+     devm IRQ, call deinit_topaz_core(), free idr/mutex, reset globals, and fix
+     upstream kfree(&ctx->lock) interior-pointer bug in topaz_device.c.
+5. V4L2: hide H.264 profiles the encoder rejects and keep the xfer_func set by
+   the application.
+
+Upstream-Status: Inappropriate [out-of-tree TI VXE384 Linux 7.3 port]
+---
 diff --git a/encoder/topaz_api.c b/encoder/topaz_api.c
-index 697cd82..f617dbd 100644
+index 697cd82..4012609 100644
 --- a/encoder/topaz_api.c
 +++ b/encoder/topaz_api.c
 @@ -615,27 +615,6 @@ static int topaz_process_message(struct topaz_stream_context *str_ctx, struct mt
@@ -70,6 +102,260 @@ index 697cd82..f617dbd 100644
  		} else {
  			if (feedback_struct->coded_package->coded_buffer[0]) {
  				/* Send callback for coded_buffer ready */
+@@ -848,9 +851,14 @@ int deinit_topaz_core(void)
+ {
+ 	unsigned int index;
+ 
+-	mutex_destroy(global_topaz_core_context->mutex);
+-	kfree(global_topaz_core_context->mutex);
+-	global_topaz_core_context->mutex = NULL;
++	if (!is_topaz_core_initialized || !global_topaz_core_context)
++		return IMG_SUCCESS;
++
++	if (global_topaz_core_context->mutex) {
++		mutex_destroy(global_topaz_core_context->mutex);
++		kfree(global_topaz_core_context->mutex);
++		global_topaz_core_context->mutex = NULL;
++	}
+ 
+ 	if (topaz_mmu_free(global_topaz_core_context->dev_handle->vxe_arg,
+ 			   &global_cmd_data_dev_addr))
+@@ -861,6 +869,10 @@ int deinit_topaz_core(void)
+ 				   &global_cmd_data_info[index]))
+ 			IMG_DBG_ASSERT("Free failed"  == NULL);
+ 
++	kfree(global_topaz_core_context);
++	global_topaz_core_context = NULL;
++	is_topaz_core_initialized = FALSE;
++
+ 	return IMG_SUCCESS;
+ }
+ 
+@@ -2760,7 +2772,20 @@ int topaz_stream_create(void *vxe_ctx, struct img_video_params *video_params,
+ 	}
+ 
+ 	/* initialise video context structure */
+-	return (topaz_video_create_context(str_ctx, video_params, rc_params));
++	{
++		int ret = topaz_video_create_context(str_ctx, video_params, rc_params);
++
++		if (ret != IMG_SUCCESS) {
++			if (enc->video) {
++				topaz_stream_destroy(str_ctx);
++			} else {
++				kfree(enc);
++				kfree(str_ctx);
++			}
++			*topaz_str_context = NULL;
++		}
++		return ret;
++	}
+ }
+ 
+ /*
+@@ -3081,6 +3106,18 @@ int topaz_flush_stream(void *topaz_str_ctx, unsigned int frame_cnt)
+ 	return IMG_SUCCESS;
+ }
+ 
++void topaz_stream_abort(void *topaz_str_ctx)
++{
++	struct topaz_stream_context *str_ctx = topaz_str_ctx;
++	struct img_enc_context *enc = str_ctx ? str_ctx->enc_ctx : NULL;
++
++	if (!enc || !enc->video || !enc->video->dd_str_ctx)
++		return;
++
++	topazdd_destroy_stream_ctx(enc->video->dd_str_ctx);
++	enc->video->dd_str_ctx = NULL;
++}
++
+ /*
+  * Destroy the Video Encoder context
+  */
+@@ -3094,6 +3131,15 @@ static int topaz_video_destroy_context(struct topaz_stream_context *str_ctx)
+ 	max_cores = topazdd_get_num_pipes(str_ctx->core_ctx->dev_handle);
+ 	enc = str_ctx->enc_ctx;
+ 	video = enc->video;
++	if (!video)
++		return IMG_SUCCESS;
++
++	/*
++	 * Abort hardware stream and wait for MTX sync BEFORE unmapping/freeing
++	 * any stream MMU buffers, so an in-flight encode cannot page-fault and
++	 * halt other simultaneous streams.
++	 */
++	topaz_stream_abort(str_ctx);
+ 
+ 	for (i = 0; i < enc->pipes_to_use; i++)
+ 		if (topaz_get_pipe_usage(enc->base_pipe + i, NULL) == enc->ctx_num)
+@@ -3101,27 +3147,36 @@ static int topaz_video_destroy_context(struct topaz_stream_context *str_ctx)
+ 
+ 	if (video->standard == IMG_STANDARD_H264 && video->weighted_prediction) {
+ 		for (i = 0; i < video->slots_in_use; i++) {
+-			if (topaz_mmu_stream_free(str_ctx->mmu_ctx,
++			if (video->weighted_prediction_mem[i].dev_virt &&
++			    topaz_mmu_stream_free(str_ctx->mmu_ctx,
+ 						  &video->weighted_prediction_mem[i]))
+ 				IMG_DBG_ASSERT("Free failed" == NULL);
+ 		}
+ 	}
+ 
+ 	for (i = 0; i < video->coded_package_max_num; i++) {
+-		if (topaz_mmu_stream_free
+-			(str_ctx->mmu_ctx,
+-			 &video->coded_package[i]->mtx_info.code_package_fw_buffer->mem_info))
+-			IMG_DBG_ASSERT("Free failed" == NULL);
++		if (!video->coded_package[i])
++			continue;
++		if (video->coded_package[i]->mtx_info.code_package_fw_buffer) {
++			if (video->coded_package[i]->mtx_info.code_package_fw_buffer->mem_info.dev_virt &&
++			    topaz_mmu_stream_free
++				(str_ctx->mmu_ctx,
++				 &video->coded_package[i]->mtx_info.code_package_fw_buffer->mem_info))
++				IMG_DBG_ASSERT("Free failed" == NULL);
+ 
+-		kfree(video->coded_package[i]->mtx_info.code_package_fw_buffer);
+-		video->coded_package[i]->mtx_info.code_package_fw_buffer = NULL;
++			kfree(video->coded_package[i]->mtx_info.code_package_fw_buffer);
++			video->coded_package[i]->mtx_info.code_package_fw_buffer = NULL;
++		}
+ 
+-		if (topaz_mmu_stream_free(str_ctx->mmu_ctx,
+-					  &video->coded_package[i]->header_buffer->mem_info))
+-			IMG_DBG_ASSERT("Free failed" == NULL);
++		if (video->coded_package[i]->header_buffer) {
++			if (video->coded_package[i]->header_buffer->mem_info.dev_virt &&
++			    topaz_mmu_stream_free(str_ctx->mmu_ctx,
++						  &video->coded_package[i]->header_buffer->mem_info))
++				IMG_DBG_ASSERT("Free failed" == NULL);
+ 
+-		kfree(video->coded_package[i]->header_buffer);
+-		video->coded_package[i]->header_buffer = NULL;
++			kfree(video->coded_package[i]->header_buffer);
++			video->coded_package[i]->header_buffer = NULL;
++		}
+ 
+ 		kfree(video->coded_package[i]);
+ 		video->coded_package[i] = NULL;
+@@ -3262,13 +3317,15 @@ static int topaz_video_destroy_context(struct topaz_stream_context *str_ctx)
+ 		}
+ 	}
+ 
+-	topazdd_destroy_stream_ctx(video->dd_str_ctx);
+-
+-	topaz_mmu_stream_destroy(&global_topaz_core_context->dev_handle->topaz_mmu_ctx,
+-				 str_ctx->mmu_ctx);
++	if (str_ctx->mmu_ctx) {
++		topaz_mmu_stream_destroy(&global_topaz_core_context->dev_handle->topaz_mmu_ctx,
++					 str_ctx->mmu_ctx);
++		str_ctx->mmu_ctx = NULL;
++	}
+ 
+ 	/* free the video encoder structure itself */
+ 	kfree(video);
++	enc->video = NULL;
+ 
+ 	return IMG_SUCCESS;
+ }
+diff --git a/encoder/topaz_api.h b/encoder/topaz_api.h
+index e8948d6..23f4d54 100644
+--- a/encoder/topaz_api.h
++++ b/encoder/topaz_api.h
+@@ -898,6 +898,12 @@ int topaz_flush_stream(void *topaz_str_ctx, unsigned int frame_cnt);
+ 
+ int topaz_stream_destroy(void *topaz_str_ctx);
+ 
++/*
++ * Abort the firmware side of a stream. No callbacks arrive after this returns;
++ * the stream can then only be destroyed.
++ */
++void topaz_stream_abort(void *topaz_str_ctx);
++
+ /*
+  * Load the given context onto the hardware
+  */
+diff --git a/encoder/topaz_device.c b/encoder/topaz_device.c
+index 4fe802e..75eab50 100644
+--- a/encoder/topaz_device.c
++++ b/encoder/topaz_device.c
+@@ -1148,6 +1148,8 @@ void topazdd_destroy_stream_ctx(void *dd_str_ctx)
+ 	}
+ 
+ 	comm_unlock(sock->ctx, COMM_LOCK_BOTH);
++	/* The worker that signalled the abort may still be returning */
++	flush_work(sock->work);
+ 	kfree(sock->event);
+ 	mutex_destroy(sock->sync_wb_mutex);
+ 	kfree(sock->sync_wb_mutex);
+@@ -1372,6 +1374,7 @@ static void topazdd_deinit_comms(struct topaz_dev_ctx *ctx)
+ 			topaz_mmu_free(ctx->vxe_arg, mem_info);
+ 		}
+ 		kfree(g_aps_wb_data_info);
++		g_aps_wb_data_info = NULL;
+ 	}
+ 
+ 	/* Close all of the opened sockets */
+@@ -1446,7 +1449,8 @@ int topazdd_init(unsigned long long reg_base, unsigned int reg_size, unsigned in
+ 	ctx->multi_core_mem_addr = (void *)topaz_mem_space[REG_TOPAZHP_MULTICORE].cpu_addr;
+ 
+ 	if (!ctx->multi_core_mem_addr) {
+-		kfree(&ctx->lock);
++		g_lock = NULL;
++		kfree(ctx->lock);
+ 		kfree(ctx);
+ 		return IMG_ERROR_DEVICE_NOT_FOUND;
+ 	}
+@@ -1463,7 +1467,8 @@ int topazdd_init(unsigned long long reg_base, unsigned int reg_size, unsigned in
+ 	ret = topazdd_init_comms(ctx, mmu_flags);
+ 	if (ret) {
+ 		topazdd_int_disable(ctx, ~0);
+-		kfree(&ctx->lock);
++		g_lock = NULL;
++		kfree(ctx->lock);
+ 		kfree(ctx);
+ 		return ret;
+ 	}
+@@ -1475,7 +1480,8 @@ int topazdd_init(unsigned long long reg_base, unsigned int reg_size, unsigned in
+ 	if (ret) {
+ 		topazdd_deinit_comms(ctx);
+ 		topazdd_int_disable(ctx, ~0);
+-		kfree(&ctx->lock);
++		g_lock = NULL;
++		kfree(ctx->lock);
+ 		kfree(ctx);
+ 		return ret;
+ 	}
+@@ -1495,13 +1501,14 @@ void topazdd_deinit(void *data)
+ 	struct topaz_dev_ctx *ctx = data;
+ 	unsigned int reg;
+ 
++	if (!ctx)
++		return;
++
+ 	/* If the interrupt was defined then it is also safe to clear interrupts
+ 	 * and reset the core....
+ 	 */
+ 	if (ctx->initialized) {
+-		topazdd_deinit_comms(ctx);
+-
+-		/* Disable interrupts...*/
++		/* Disable interrupts before tearing down comms & buffers */
+ 		topazdd_int_disable(ctx, ~0);
+ 
+ 		/* disable interrupts on Topaz core */
+@@ -1516,8 +1523,11 @@ void topazdd_deinit(void *data)
+ 		VXE_WR_REG32(ctx->multi_core_mem_addr, TOPAZHP_TOP_CR_MULTICORE_INT_CLEAR,
+ 			     MASK_TOPAZHP_TOP_CR_INTCLR_MTX);
+ 
++		topazdd_deinit_comms(ctx);
++
+ 		g_lock = NULL;
+-		kfree(&ctx->lock);
++		kfree(ctx->lock);
++		ctx->lock = NULL;
+ 	}
+ 
+ 	kfree(data);
 diff --git a/encoder/vxe_enc.c b/encoder/vxe_enc.c
 index ef58158..26b9c6a 100644
 --- a/encoder/vxe_enc.c
@@ -85,10 +371,19 @@ index ef58158..26b9c6a 100644
  		type __a = a; \
  		type __b = b; \
 diff --git a/encoder/vxe_enc.h b/encoder/vxe_enc.h
-index 98ce3fd..3cf0041 100644
+index 98ce3fd..149338a 100644
 --- a/encoder/vxe_enc.h
 +++ b/encoder/vxe_enc.h
-@@ -142,9 +142,9 @@ struct vxe_dev {
+@@ -16,6 +16,8 @@
+ #define _VXE_ENC_H
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-mem2mem.h>
+@@ -142,9 +144,9 @@ struct vxe_dev {
  #define S_FMT_FLAG_CAP_RECV 0x2
  #define S_FMT_FLAG_STREAM_CREATED 0x4
  
@@ -100,11 +395,223 @@ index 98ce3fd..3cf0041 100644
  #define VXE_ENCODER_MIN_HEIGHT 64
  
  #define VXE_ENCODER_DEFAULT_HEIGHT 240
+@@ -205,6 +207,9 @@ struct vxe_enc_ctx {
+ 	unsigned int available_coded_packages;
+ 	unsigned int available_source_frames;
+ 	unsigned int frames_encoding;
++	unsigned char hw_failed; /* stream aborted; needs a new S_FMT */
++	wait_queue_head_t encode_wq;
++	struct delayed_work abort_work;
+ 	unsigned int frame_num;
+ 	unsigned int last_frame_num;
+ 	unsigned int cap_seq;   /* sequence number on capture port */
 diff --git a/encoder/vxe_v4l2.c b/encoder/vxe_v4l2.c
-index 89f96fa..5e65fa6 100644
+index 89f96fa..9f1bca4 100644
 --- a/encoder/vxe_v4l2.c
 +++ b/encoder/vxe_v4l2.c
-@@ -884,7 +884,7 @@ static int vxe_open(struct file *file)
+@@ -171,6 +171,7 @@ static void vxe_return_resource(void *ctx_handle, enum vxe_cb_type type,
+ 		}
+ 		if (ctx->frames_encoding < 2)
+ 			v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
++		wake_up_all(&ctx->encode_wq);
+ 		break;
+ 	case VXE_CB_SRC_FRAME_RELEASE:
+ 		if (!img_buf_ref)
+@@ -179,7 +180,9 @@ static void vxe_return_resource(void *ctx_handle, enum vxe_cb_type type,
+ 		buf = container_of((struct img_frame *)img_buf_ref, struct vxe_buffer, src_frame);
+ 		vb2_set_plane_payload(&buf->buffer.vb.vb2_buf, 0, size);
+ 		v4l2_m2m_buf_done(&buf->buffer.vb, VB2_BUF_STATE_DONE);
+-		ctx->frames_encoding--;
++		if (ctx->frames_encoding > 0)
++			ctx->frames_encoding--;
++		wake_up_all(&ctx->encode_wq);
+ 		break;
+ 	case VXE_CB_ERROR_FATAL:
+ 		break;
+@@ -276,6 +279,9 @@ static void device_run(void *priv)
+ 		if (ret) {
+ 			dev_err(dev, "Failed to send encode_frame command %d\n",
+ 				ret);
++			/* Retrying under ctx->mutex would spin forever */
++			ctx->hw_failed = TRUE;
++			break;
+ 		} else {
+ 			/* TODO: Account for scenarios where these are not 1 */
+ 			ctx->available_source_frames--;
+@@ -284,6 +290,9 @@ static void device_run(void *priv)
+ 		}
+ 	}
+ 
++	if (ctx->frames_encoding == 0)
++		v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
++
+ 	mutex_unlock((struct mutex *)ctx->mutex);
+ }
+ 
+@@ -291,6 +300,9 @@ static int job_ready(void *priv)
+ {
+ 	struct vxe_enc_ctx *ctx = priv;
+ 
++	if (ctx->hw_failed || !ctx->topaz_str_context)
++		return 0;
++
+ 	/*
+ 	 * In normal play, check if we can
+ 	 * submit any source or coded buffers
+@@ -320,12 +332,31 @@ static int job_ready(void *priv)
+ 	return 0;
+ }
+ 
++static void vxe_abort_work_fn(struct work_struct *work)
++{
++	struct vxe_enc_ctx *ctx =
++		container_of(to_delayed_work(work), struct vxe_enc_ctx, abort_work);
++
++	if (v4l2_m2m_get_curr_priv(ctx->dev->m2m_dev) == ctx) {
++		dev_warn(ctx->dev->dev,
++			 "job_abort watchdog forcing m2m finish (frames_encoding=%u)\n",
++			 ctx->frames_encoding);
++		v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
++	}
++}
++
+ static void job_abort(void *priv)
+ {
+-	/* TODO: stub */
+ 	struct vxe_enc_ctx *ctx = priv;
+ 
++	/*
++	 * device_run() and the coded-buffer callback always finish the job.
++	 * Do not finish it here: frames_encoding is also 0 while device_run()
++	 * is still pending, and finishing early would let the context be freed
++	 * underneath it. The watchdog only covers a wedged encoder.
++	 */
+ 	ctx->core_streaming = FALSE;
++	schedule_delayed_work(&ctx->abort_work, msecs_to_jiffies(500));
+ }
+ 
+ static const struct v4l2_m2m_ops m2m_ops = {
+@@ -359,7 +390,7 @@ static int vxe_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
+ 	struct vxe_enc_q_data *queue;
+ 
+ 	queue = get_queue(ctx, vq->type);
+-	if (!queue)
++	if (!queue || !ctx->topaz_str_context)
+ 		return -EINVAL;
+ 
+ 	if (*nplanes) {
+@@ -547,10 +578,26 @@ static void vxe_buf_cleanup(struct vb2_buffer *vb)
+ 	topaz_stream_unmap_buf_sg(ctx->topaz_str_context, &buf->buf_info);
+ }
+ 
++static void vxe_return_queued(struct vxe_enc_ctx *ctx, struct vb2_queue *vq,
++			      enum vb2_buffer_state state)
++{
++	struct vb2_v4l2_buffer *vb;
++
++	while ((vb = V4L2_TYPE_IS_OUTPUT(vq->type) ?
++		     v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
++		     v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx)))
++		v4l2_m2m_buf_done(vb, state);
++}
++
+ static int vxe_start_streaming(struct vb2_queue *vq, unsigned int count)
+ {
+ 	struct vxe_enc_ctx *ctx = vb2_get_drv_priv(vq);
+ 	struct vxe_enc_q_data *queue;
++
++	if (ctx->hw_failed) {
++		vxe_return_queued(ctx, vq, VB2_BUF_STATE_QUEUED);
++		return -EIO;
++	}
+ 	ctx->core_streaming = TRUE;
+ 
+ 	queue = get_queue(ctx, vq->type);
+@@ -563,26 +610,44 @@ static void vxe_stop_streaming(struct vb2_queue *vq)
+ {
+ 	struct vxe_enc_ctx *ctx = vb2_get_drv_priv(vq);
+ 	struct device *dev = ctx->dev->dev;
+-	struct vb2_v4l2_buffer *vb;
+ 	struct vxe_enc_q_data *queue;
++	unsigned int i;
+ 
+ 	queue = get_queue(ctx, vq->type);
+-	/* Unmap all buffers in v4l2 from mmu */
+ 	mutex_lock_nested(ctx->mutex, SUBCLASS_VXE_V4L2);
+ 	ctx->core_streaming = FALSE;
+-	if (!V4L2_TYPE_IS_OUTPUT(queue->fmt->type)) {
+-		while (v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx)) {
+-			vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+-			if (!vb)
+-				dev_err(dev, "Next dst buffer is null\n");
+-			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+-		}
+-	} else {
+-		while (v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx)) {
+-			vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+-			if (!vb)
+-				dev_err(dev, "Next dst buffer is null\n");
+-			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
++	mutex_unlock(ctx->mutex);
++
++	/*
++	 * With 2-deep pipelining, v4l2_m2m_cancel_job() can return while 1
++	 * frame is still actively encoding in firmware. Wait for in-flight
++	 * frames to finish before returning buffers to vb2 / destroying stream.
++	 */
++	wait_event_timeout(ctx->encode_wq, ctx->frames_encoding == 0,
++			   msecs_to_jiffies(500));
++	cancel_delayed_work_sync(&ctx->abort_work);
++
++	/*
++	 * Encoder wedged: abort the firmware stream so it can no longer touch
++	 * or complete these buffers. S_FMT creates a fresh stream.
++	 */
++	if (ctx->frames_encoding > 0 || ctx->hw_failed) {
++		dev_warn(dev, "aborting stream with %u frame(s) still encoding\n",
++			 ctx->frames_encoding);
++		ctx->hw_failed = TRUE;
++		topaz_stream_abort(ctx->topaz_str_context);
++		ctx->frames_encoding = 0;
++	}
++
++	mutex_lock_nested(ctx->mutex, SUBCLASS_VXE_V4L2);
++	queue->streaming = FALSE;
++	vxe_return_queued(ctx, vq, VB2_BUF_STATE_ERROR);
++	if (ctx->hw_failed) {
++		for (i = 0; i < vq->max_num_buffers; i++) {
++			struct vb2_buffer *vb = vb2_get_buffer(vq, i);
++
++			if (vb && vb->state == VB2_BUF_STATE_ACTIVE)
++				vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
+ 		}
+ 	}
+ 	mutex_unlock(ctx->mutex);
+@@ -784,10 +849,15 @@ static int vxe_open(struct file *file)
+ 	v4l2_ctrl_hdl = &ctx->v4l2_ctrl_hdl;
+ 
+ 	ctx->mutex = kzalloc(sizeof(*ctx->mutex), GFP_KERNEL);
+-	if (!ctx->mutex)
++	if (!ctx->mutex) {
++		kfree(ctx);
++		mutex_unlock((struct mutex *)vxe->mutex);
+ 		return -ENOMEM;
++	}
+ 
+ 	mutex_init(ctx->mutex);
++	init_waitqueue_head(&ctx->encode_wq);
++	INIT_DELAYED_WORK(&ctx->abort_work, vxe_abort_work_fn);
+ 
+ 	ctx->dev = vxe;
+ 	ctx->s_fmt_flags = 0;
+@@ -880,11 +950,13 @@ static int vxe_open(struct file *file)
+ 	v4l2_ctrl_new_std_menu(v4l2_ctrl_hdl, &vxe_enc_ctrl_ops,
+ 			       V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+ 			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+-				   0,
++			       ~(BIT(V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |
++				 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_MAIN) |
++				 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH)),
  			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
  	v4l2_ctrl_new_std_menu(v4l2_ctrl_hdl, &vxe_enc_ctrl_ops,
  			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
@@ -113,7 +620,52 @@ index 89f96fa..5e65fa6 100644
  			       V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
  	v4l2_ctrl_new_std(v4l2_ctrl_hdl, &vxe_enc_ctrl_ops,
  			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 2);
-@@ -1434,11 +1434,21 @@ static int vxe_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+@@ -897,8 +969,13 @@ static int vxe_open(struct file *file)
+ 			  0, 1, 1, 1);
+ 
+ 	if (v4l2_ctrl_hdl->error) {
++		v4l2_ctrl_handler_free(v4l2_ctrl_hdl);
++		v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++		v4l2_fh_exit(&ctx->fh);
++		mutex_destroy(ctx->mutex);
+ 		kfree(ctx->mutex);
+ 		kfree(ctx);
++		mutex_unlock((struct mutex *)vxe->mutex);
+ 		return -ENODEV;
+ 	}
+ 
+@@ -933,7 +1010,9 @@ static int vxe_release(struct file *file)
+ 	v4l2_fh_del(&ctx->fh);
+ #endif
+ 	v4l2_fh_exit(&ctx->fh);
++	v4l2_ctrl_handler_free(&ctx->v4l2_ctrl_hdl);
+ 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	cancel_delayed_work_sync(&ctx->abort_work);
+ 
+ 	if (ctx->s_fmt_flags & S_FMT_FLAG_STREAM_CREATED)
+ 		topaz_stream_destroy(ctx->topaz_str_context);
+@@ -1113,7 +1192,6 @@ static int vxe_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 
+ 	pix_mp->field = V4L2_FIELD_NONE;
+ 	pix_mp->flags = 0;
+-	pix_mp->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+ 	memset(&f->fmt.pix_mp.reserved, 0, sizeof(f->fmt.pix_mp.reserved));
+ 
+ 	return 0;
+@@ -1148,6 +1226,12 @@ static int vxe_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 	if (!queue)
+ 		return -EINVAL;
+ 
++	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) ||
++	    ((ctx->s_fmt_flags & S_FMT_FLAG_STREAM_CREATED) &&
++	     (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) ||
++	      vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))))
++		return -EBUSY;
++
+ 	pix_mp = &f->fmt.pix_mp;
+ 
+ 	queue->fmt = fmt;
+@@ -1434,11 +1518,22 @@ static int vxe_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
  	    (ctx->s_fmt_flags & S_FMT_FLAG_CAP_RECV)) {
  		/* if the stream has already been created for this context */
  		/* better destroy the original, and create a new one */
@@ -135,10 +687,23 @@ index 89f96fa..5e65fa6 100644
 +			ctx->topaz_str_context = NULL;
 +			return -EINVAL;
 +		}
++		ctx->hw_failed = FALSE;
  
  		topaz_h264_prepare_sequence_header(ctx->topaz_str_context,
  						   ctx->sh_params.width_in_mbs_minus1 + 1,
-@@ -1872,7 +1882,7 @@ static int vxe_enc_probe(struct platform_device *pdev)
+@@ -1806,8 +1901,9 @@ static int vxe_enc_probe(struct platform_device *pdev)
+ 
+ 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+ 	if (!ctx) {
+-		free_irq(module_irq, &vxe->topaz_dev_ctx);
+-		return -ENOMEM;
++		devm_free_irq(&pdev->dev, module_irq, &vxe->topaz_dev_ctx);
++		ret = -ENOMEM;
++		goto out_put_sync;
+ 	}
+ 	ctx->dev = vxe;
+ 
+@@ -1872,7 +1968,7 @@ static int vxe_enc_probe(struct platform_device *pdev)
  		goto out_vid_dev;
  	}
  
@@ -147,3 +712,62 @@ index 89f96fa..5e65fa6 100644
  	if (ret) {
  		dev_err(&pdev->dev, "Failed to register video device\n");
  		goto out_vid_reg;
+@@ -1894,7 +1990,7 @@ topazdd_deinit:
+ 	topazdd_deinit(vxe->topaz_dev_ctx);
+ out_free_irq:
+ 	kfree(vxe->ctx);
+-	free_irq(module_irq, &vxe->topaz_dev_ctx);
++	devm_free_irq(&pdev->dev, module_irq, &vxe->topaz_dev_ctx);
+ out_put_sync:
+ 	pm_runtime_put_sync(&pdev->dev);
+ heap_add_failed:
+@@ -1919,16 +2015,45 @@ static void vxe_enc_remove(struct platform_device *pdev)
+ {
+ 	struct vxe_dev *vxe = platform_get_drvdata(pdev);
+ 
+-	topazdd_deinit(vxe->topaz_dev_ctx);
++	if (!vxe)
++		return;
+ 
+-	kfree(vxe->ctx);
+-	vxe_deinit_mem(vxe);
++	if (vxe->vfd) {
++		video_unregister_device(vxe->vfd);
++		vxe->vfd = NULL;
++	}
++	if (vxe->m2m_dev) {
++		v4l2_m2m_release(vxe->m2m_dev);
++		vxe->m2m_dev = NULL;
++	}
++	v4l2_device_unregister(&vxe->ti_vxe_dev);
+ 
+-	free_irq(vxe->module_irq, &vxe->topaz_dev_ctx);
++	devm_free_irq(&pdev->dev, vxe->module_irq, &vxe->topaz_dev_ctx);
++
++	deinit_topaz_core();
++	if (vxe->topaz_dev_ctx) {
++		topazdd_deinit(vxe->topaz_dev_ctx);
++		vxe->topaz_dev_ctx = NULL;
++	}
++
++	if (vxe->streams) {
++		idr_destroy(vxe->streams);
++		kfree(vxe->streams);
++		vxe->streams = NULL;
++	}
++
++	vxe_deinit_mem(vxe);
++	kfree(vxe->ctx);
++	vxe->ctx = NULL;
+ 
+ 	pm_runtime_put_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ 
++	if (vxe->mutex) {
++		mutex_destroy(vxe->mutex);
++		kfree(vxe->mutex);
++		vxe->mutex = NULL;
++	}
+ }
+ 
+ static struct platform_driver vxe_enc_driver = {

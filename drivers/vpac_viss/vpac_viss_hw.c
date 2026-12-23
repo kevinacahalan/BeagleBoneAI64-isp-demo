@@ -914,12 +914,18 @@ static void vpac_viss_hw_configure_geom(viss_iomem_t viss, viss_iomem_t hts,
 	viss_wr32(rawfe, 0xD8U, (pwl3_wb << 16) | pwl3_wb);
 	viss_wr32(rawfe, 0xDCU, (pwl3_wb << 16) | pwl3_wb);
 
-	/* Update enabled NSF4V / GLBCE frame dimensions if active */
-	if (p->nsf4_strength > 0U)
-		viss_wr32(nsf4v, 0x0CU, ((h - 1U) << 16) | (w - 1U));
-	if (p->glbce_strength > 0U && w >= 480U && h >= 240U) {
-		viss_wr32(glbce, 0xB8U, w);
-		viss_wr32(glbce, 0xBCU, h);
+	/* Update enabled NSF4V / GLBCE frame dimensions only when already powered/enabled
+	 * in VISS_TOP CNTL (0x10); writing disabled sub-block regs can bus-fault.
+	 */
+	{
+		viss_u32 top_cntl = viss_rd32(viss + VISS_TOP_OFF, 0x10U);
+
+		if ((top_cntl & (1U << 1)) && p->nsf4_strength > 0U)
+			viss_wr32(nsf4v, 0x0CU, ((h - 1U) << 16) | (w - 1U));
+		if ((top_cntl & 1U) && p->glbce_strength > 0U && w >= 480U && h >= 240U) {
+			viss_wr32(glbce, 0xB8U, w);
+			viss_wr32(glbce, 0xBCU, h);
+		}
 	}
 
 	/* FCP_CFA / FCP_FCC / FCP_EE dimensions & 4:2:2 chroma mode */
@@ -1129,6 +1135,8 @@ void vpac_viss_hw_apply_frame(viss_iomem_t viss, viss_iomem_t hts,
 		cache->lsc_height     = p->height;
 		cache->nsf4_strength  = p->nsf4_strength;
 		cache->glbce_strength = p->glbce_strength;
+		cache->glbce_width    = p->width;
+		cache->glbce_height   = p->height;
 		cache->ee_strength    = p->ee_strength;
 		cache->gamma_enable   = p->gamma_enable;
 		cache->gamma_centi    = gc;
@@ -1179,15 +1187,25 @@ void vpac_viss_hw_apply_frame(viss_iomem_t viss, viss_iomem_t hts,
 		program_nsf4v(viss, p);
 		cache->nsf4_strength = p->nsf4_strength;
 	}
-	if (cache->glbce_strength != p->glbce_strength) {
-		program_glbce(viss, cache, p);
-		cache->glbce_strength = p->glbce_strength;
-	} else if (p->glbce_strength > 0U && cache->glbce_inited) {
-		viss_u32 gst = viss_rd32(viss + VISS_TOP_OFF, 0x108U);
-		if ((gst & (1U << 2)) && !(gst & (1U << 3)))
-			glbce_wait_filt_done(viss + VISS_TOP_OFF);
-		else if (gst & 0x7FU)
-			viss_wr32(viss + VISS_TOP_OFF, 0x108U, 0x7FU);
+	{
+		int glbce_prev_ok = (cache->glbce_width >= 480U && cache->glbce_height >= 240U);
+		int glbce_now_ok  = (p->width >= 480U && p->height >= 240U);
+
+		if (cache->glbce_strength != p->glbce_strength ||
+		    (p->glbce_strength > 0U && glbce_prev_ok != glbce_now_ok)) {
+			program_glbce(viss, cache, p);
+			cache->glbce_strength = p->glbce_strength;
+			cache->glbce_width    = p->width;
+			cache->glbce_height   = p->height;
+		} else if (p->glbce_strength > 0U && glbce_now_ok && cache->glbce_inited) {
+			viss_u32 gst = viss_rd32(viss + VISS_TOP_OFF, 0x108U);
+			if ((gst & (1U << 2)) && !(gst & (1U << 3)))
+				glbce_wait_filt_done(viss + VISS_TOP_OFF);
+			else if (gst & 0x7FU)
+				viss_wr32(viss + VISS_TOP_OFF, 0x108U, 0x7FU);
+			cache->glbce_width  = p->width;
+			cache->glbce_height = p->height;
+		}
 	}
 	if (cache->ee_strength != p->ee_strength) {
 		program_fcp_ee(viss, cache, p);
@@ -1487,4 +1505,123 @@ void vpac_msc_hw_build_trpds(struct vpac_trpd *in_desc,
 		       VPAC0_SL2_PHYS + VPAC_SL2_MSC_OUT_OFF, dst_pa,
 		       out_w, VPAC_MSC_OUT_LINES, out_h,
 		       out_ddr_stride, (viss_s32)align64(out_w), 0);
+}
+
+/* ---------------- Recovery after a frame timeout ---------------- */
+
+#define HTS_SCH_EN		(1U << 0)
+/* STATE, DEBUG_RDY and PAUSE: everything in a scheduler that is not configuration */
+#define HTS_SCH_RUNTIME		((0xfU << 7) | (1U << 12) | (1U << 6))
+#define LSE_STATUS_IDLE		0x08U
+#define DRU_CHRT_SWTRIG(ch)	(0x60008U + (viss_u32)(ch) * 0x100U)
+#define DRU_LOCAL_TRIGGER0	(1U << 2) /* the event our TRs wait for */
+#define TRPD_RESP_PENDING	0xdeadbeefU
+
+struct vpac_engine {
+	viss_u32 pipe;
+	viss_u32 core_sch;
+	viss_u32 lse;
+	viss_u32 deps[3];
+	viss_u32 dma_sch[3];
+};
+
+static const struct vpac_engine vpac_engines[] = {
+	[VPAC_ENGINE_VISS] = {
+		HTS_PIPE0_CTL, HTS_HWA0_SCH, VISS_LSE_OFF,
+		{ HTS_HWA0_CONS0, HTS_HWA0_PROD2, HTS_HWA0_PROD3 },
+		{ HTS_DMA0_SCH, HTS_DMA242_SCH, HTS_DMA243_SCH },
+	},
+	[VPAC_ENGINE_MSC] = {
+		HTS_PIPE1_CTL, HTS_HWA4_SCH, MSC_LSE_OFF,
+		{ HTS_HWA4_CONS0, HTS_HWA4_PROD0 },
+		{ HTS_DMA32_SCH, HTS_DMA304_SCH },
+	},
+};
+
+static int trpd_pending(const struct vpac_trpd *d)
+{
+	viss_u32 ntr = (d->info0 & 0x3fffU) + 1U;
+	const viss_u8 *resp = (const viss_u8 *)d + 64U + ntr * 64U + (ntr - 1U) * 4U;
+
+	return *(const volatile viss_u32 *)resp == TRPD_RESP_PENDING;
+}
+
+/* Lines (icnt1) and wraps (icnt2) left in the current TR */
+static viss_u32 dru_count(viss_iomem_t dru, viss_u16 ch)
+{
+	viss_u32 lines = viss_rd32(dru, DRU_CHRT_STATUS_CNT(ch)) >> 16;
+	viss_u32 wraps = viss_rd32(dru, DRU_CHRT_STATUS_CNT(ch) + 4U) & 0xffffU;
+
+	return (wraps << 16) | lines;
+}
+
+/*
+ * Complete a half-done transfer with one software trigger per missing line.
+ * The channel cannot be torn down while its TR waits for a trigger. One trigger
+ * too many would shift the next frame by a line, so stop exactly at the end:
+ * the count then reads as the last TR's initial value.
+ */
+static int dru_drain(viss_iomem_t dru, viss_u16 ch, const struct vpac_trpd *d)
+{
+	viss_u32 ntr = (d->info0 & 0x3fffU) + 1U;
+	const struct vpac_tr9 *last_tr = &d->tr[ntr - 1U];
+	viss_u32 last = ((viss_u32)last_tr->icnt2 << 16) | last_tr->icnt1;
+	viss_u32 lines = 0U, n, us;
+
+	for (n = 0U; n < ntr; n++)
+		lines += (viss_u32)d->tr[n].icnt1 * d->tr[n].icnt2;
+
+	for (n = 0U; n < lines && trpd_pending(d); n++) {
+		viss_u32 before = dru_count(dru, ch);
+
+		viss_wr32(dru, DRU_CHRT_SWTRIG(ch), DRU_LOCAL_TRIGGER0);
+		for (us = 0U; dru_count(dru, ch) == before; us++) {
+			if (us >= 2000U)
+				return trpd_pending(d) ? -1 : 0;
+			viss_udelay(1U);
+		}
+		/* Read again: the first read may have caught a half-updated count */
+		if (dru_count(dru, ch) == last)
+			for (us = 0U; us < 200U && trpd_pending(d); us++)
+				viss_udelay(1U);
+	}
+	return trpd_pending(d) ? -1 : 0;
+}
+
+/*
+ * Never clear the pipe enable here. The TRM calls that illegal while a pipeline
+ * is active, and near the end of a frame it locks VISS0 until the board reboots.
+ * Instead detach the core from HTS, let it finish its frame alone, then complete
+ * the DMA. The caller must reprogram HTS before the next frame.
+ */
+int vpac_hw_recover(viss_u32 engine, viss_iomem_t core, viss_iomem_t hts,
+		    viss_iomem_t dru, const struct vpac_trpd *desc,
+		    const viss_u16 *utc_ch, viss_u32 num_ch)
+{
+	const struct vpac_engine *e = &vpac_engines[engine];
+	viss_u32 n = (engine == VPAC_ENGINE_VISS) ? 3U : 2U;
+	viss_u32 i, us;
+
+	if (viss_rd32(hts, e->pipe) & 1U) {
+		for (i = 0U; i < n; i++)
+			viss_wr32(hts, e->deps[i], 0U);
+		for (i = 0U; i < n; i++)
+			viss_wr32(hts, e->dma_sch[i], viss_rd32(hts, e->dma_sch[i]) &
+				  ~(HTS_SCH_RUNTIME | HTS_SCH_EN));
+		viss_wr32(hts, e->core_sch,
+			  viss_rd32(hts, e->core_sch) & ~HTS_SCH_RUNTIME);
+
+		for (us = 0U; viss_rd32(hts, e->pipe) & 1U; us += 20U) {
+			if (us >= 50000U)
+				return -1;
+			viss_udelay(20U);
+		}
+	}
+	if (viss_rd32(core, e->lse + LSE_STATUS_IDLE) != 0U)
+		return -1;
+
+	for (i = 0U; i < num_ch; i++)
+		if (trpd_pending(&desc[i]) && dru_drain(dru, utc_ch[i], &desc[i]) != 0)
+			return -1;
+	return 0;
 }

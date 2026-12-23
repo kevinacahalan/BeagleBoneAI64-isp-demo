@@ -10,7 +10,44 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <setjmp.h>
+#include <pthread.h>
 #include <jpeglib.h>
+
+struct fastjpeg_err_mgr {
+	struct jpeg_error_mgr pub;
+	jmp_buf jb;
+};
+
+static void fastjpeg_error_exit(j_common_ptr cinfo)
+{
+	struct fastjpeg_err_mgr *err = (struct fastjpeg_err_mgr *)cinfo->err;
+	longjmp(err->jb, 1);
+}
+
+/*
+ * Expand studio/limited-range BT.601 YCbCr (Y: 16..235, Cb/Cr: 16..240)
+ * emitted by VPAC0 VISS0 to full-range JFIF JPEG YCbCr (0..255) so MJPEG
+ * previews match full-range contrast and saturation without a BGR round-trip.
+ */
+static uint8_t g_lut_y[256];
+static uint8_t g_lut_c[256];
+static pthread_once_t g_lut_once = PTHREAD_ONCE_INIT;
+
+static void fastjpeg_init_luts(void)
+{
+	int i;
+	for (i = 0; i < 256; i++) {
+		int y = ((i - 16) * 255 + 109) / 219;
+		int c = ((i - 128) * 255 + (i >= 128 ? 112 : -112)) / 224 + 128;
+		if (y < 0) y = 0;
+		if (y > 255) y = 255;
+		if (c < 0) c = 0;
+		if (c > 255) c = 255;
+		g_lut_y[i] = (uint8_t)y;
+		g_lut_c[i] = (uint8_t)c;
+	}
+}
 
 /*
  * Encode an NV12 buffer (Y plane w*h + interleaved UV plane w*(h/2)) directly
@@ -25,8 +62,10 @@ int fastjpeg_encode_nv12(const uint8_t *nv12, int width, int height,
 			 uint8_t **out_buf, unsigned long *out_size)
 {
 	struct jpeg_compress_struct cinfo;
-	struct jpeg_error_mgr jerr;
-	uint8_t *y_buf = NULL, *u_buf = NULL, *v_buf = NULL;
+	struct fastjpeg_err_mgr jerr;
+	uint8_t * volatile y_buf = NULL;
+	uint8_t * volatile u_buf = NULL;
+	uint8_t * volatile v_buf = NULL;
 	JSAMPROW y_rows[16], u_rows[8], v_rows[8];
 	JSAMPARRAY planes[3] = { y_rows, u_rows, v_rows };
 	int w_pad, uv_w, uv_w_pad;
@@ -36,6 +75,8 @@ int fastjpeg_encode_nv12(const uint8_t *nv12, int width, int height,
 	if (!nv12 || width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
 	    !out_buf || !out_size)
 		return -1;
+
+	pthread_once(&g_lut_once, fastjpeg_init_luts);
 
 	if (quality < 10) quality = 10;
 	if (quality > 100) quality = 100;
@@ -64,7 +105,21 @@ int fastjpeg_encode_nv12(const uint8_t *nv12, int width, int height,
 	*out_buf = NULL;
 	*out_size = 0;
 
-	cinfo.err = jpeg_std_error(&jerr);
+	cinfo.err = jpeg_std_error(&jerr.pub);
+	jerr.pub.error_exit = fastjpeg_error_exit;
+	if (setjmp(jerr.jb)) {
+		jpeg_destroy_compress(&cinfo);
+		free(y_buf);
+		free(u_buf);
+		free(v_buf);
+		/*
+		 * Do not free *out_buf: jpeg_mem_dest() only updates it when the
+		 * image finishes, so it may already have been freed by a regrow.
+		 */
+		*out_buf = NULL;
+		*out_size = 0;
+		return -3;
+	}
 	jpeg_create_compress(&cinfo);
 	jpeg_mem_dest(&cinfo, out_buf, out_size);
 
@@ -106,10 +161,11 @@ int fastjpeg_encode_nv12(const uint8_t *nv12, int width, int height,
 			src = y_src + (size_t)sy * (size_t)width;
 
 			if (!flip_h) {
-				memcpy(dst, src, (size_t)width);
+				for (x = 0; x < width; x++)
+					dst[x] = g_lut_y[src[x]];
 			} else {
 				for (x = 0; x < width; x++)
-					dst[x] = src[width - 1 - x];
+					dst[x] = g_lut_y[src[width - 1 - x]];
 			}
 			if (w_pad > width)
 				memset(dst + width, dst[width - 1], (size_t)(w_pad - width));
@@ -130,14 +186,14 @@ int fastjpeg_encode_nv12(const uint8_t *nv12, int width, int height,
 
 			if (!flip_h) {
 				for (x = 0; x < uv_w; x++) {
-					du[x] = src[x * 2];
-					dv[x] = src[x * 2 + 1];
+					du[x] = g_lut_c[src[x * 2]];
+					dv[x] = g_lut_c[src[x * 2 + 1]];
 				}
 			} else {
 				for (x = 0; x < uv_w; x++) {
 					int sx = (uv_w - 1 - x) * 2;
-					du[x] = src[sx];
-					dv[x] = src[sx + 1];
+					du[x] = g_lut_c[src[sx]];
+					dv[x] = g_lut_c[src[sx + 1]];
 				}
 			}
 			if (uv_w_pad > uv_w) {

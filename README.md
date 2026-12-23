@@ -17,7 +17,7 @@ Drive TI's **VPAC0/VISS0 + H3A + MSC0** hardware Image Signal Processor (ISP) an
   - **CSI0:** Sony **IMX219** (Raspberry Pi Camera v2, 2-lane, 10-bit `1640×1232` `RG10`)
   - **CSI1 *(optional)*:** Sony **IMX477** 12.3 MP (Arducam B0242/B0240 HQ Camera, 4-lane @ `1050 MHz` / `8.4 Gbps` — all 6 Sony flyer modes verified on silicon: `4056×3040` 10-bit @ **60.7 fps** & 12-bit `RG12` @ **40.0 fps**, `4056×2288` @ **80.1 fps**, `2028×1520` @ **180.6 fps**, `2028×1128` @ **240.0 fps**, `1348×750` @ **351.5 fps**, all live-switchable in the VPAC0 web UI) **or** ST **VD66GY** color global shutter (STEVAL-66GYMAI1 on PCB4188D, 2-lane, 10-bit `1120×1360` `BA10`)
   - *Single-camera or bring-your-own sensor:* Running only an IMX219 on CSI0 works out of the box (pass `--csi1 imx477` or `--csi1 vd66gy` to `install-beagle.sh` / `setup-cameras.sh`; the viewer serves whichever sensors probe). You can also feed any other raw Bayer CSI sensor or offline `.raw` buffer directly into `/dev/videoN` via V4L2 M2M (`tools/vpac_isp/vpac_m2m.py`).
-- **Host PC tools:** `gcc-arm-none-eabi` (or Zephyr SDK) to compile the ~32 KB R5F firmware ELF on Debian, or `podman`/`docker` for Yocto.
+- **Host PC tools:** `gcc-arm-none-eabi` (or Zephyr SDK) to compile the ~35 KB R5F firmware ELF on Debian, or `podman`/`docker` for Yocto.
 - **Board prerequisites (Debian):** Official BeagleBoard Debian 13.8 (`v7.3-k3`) ships matching kernel headers (`/lib/modules/$(uname -r)/build`), `gcc`, `cpp`, `make`, and `curl`. Internet access is needed on first install so `setup-cameras.sh` can fetch mainline `vd56g3.c`.
 
 ---
@@ -32,6 +32,10 @@ Pick your Linux 7.3 OS path:
 | **First-time build** | ~2 min (R5F ELF on PC + `.ko` on board) | **~3 hours, ~150 GB disk** (minutes with shared `DL_DIR`/`SSTATE_DIR`) |
 | **Login** | Non-root user (`sysconf.txt`); use `sudo` | Passwordless `root` SSH *(bench network only; set `passwd`)* |
 | **Pre-installed** | Installed persistently by `install-beagle.sh` | Overlays, `imx219` + `imx477` + `vd56g3`, `cma=256M`, R5F FW, drivers, OpenCV, `ai64-dual-cam-web` |
+
+| **4-lane IMX477 10-bit, VISS0 + MSC0, web viewer, `ai64-capture` YUV** | Yes | Yes |
+| **Hardware H.264 (`vxe-enc.ko`, `vxe384.dtbo`)** | Not installed (no Debian package or test yet) | Yes |
+| **12-bit `RG12` capture** | No (needs the RAW12 CSI2RX kernel patch); the web UI hides the mode | Yes |
 
 > **Rule of thumb:** Use **Debian + Option 1 (R5F)** to get live hardware ISP running in minutes without touching eMMC. Pick **Yocto** for a single-flash image, and **Option 2 (Pure Linux A72)** only if you must keep `mcu2_0` free for another real-time task.
 
@@ -50,7 +54,7 @@ scp firmware/vpac_viss_r5f/j7-main-r5f0_0-fw USER@BOARD:/tmp/
 git clone https://github.com/kevinacahalan/BeagleBoneAI64-isp-demo.git
 cd BeagleBoneAI64-isp-demo
 sudo apt-get update && sudo apt-get install -y \
-  python3-numpy python3-opencv v4l-utils device-tree-compiler build-essential curl
+  python3-numpy python3-opencv v4l-utils device-tree-compiler build-essential curl libjpeg-dev
 sudo ./platform/beagle-linux/scripts/install-beagle.sh --fw /tmp/j7-main-r5f0_0-fw
 sudo reboot
 
@@ -60,7 +64,7 @@ cat /sys/devices/platform/ti-vpac-viss-r5f/stats
 ai64-dual-cam-web
 ```
 
-- Pass `--csi1 imx477` *(default)* or `--csi1 vd66gy` to select the CSI1 sensor overlay/driver, and `--enable-web` to auto-start `dual-cam-web.service` on boot. *(Kernel upgrades require re-running `install-beagle.sh` to rebuild `ti_vpac_viss_r5f.ko` and out-of-tree camera modules against the new kernel.)*
+- Pass `--csi1 imx477` or `--csi1 vd66gy` to select the CSI1 sensor overlay/driver (default: keep the sensor already enabled, else IMX477), and `--enable-web` to auto-start `dual-cam-web.service` on boot. *(Kernel upgrades require re-running `install-beagle.sh` to rebuild `ti_vpac_viss_r5f.ko` and out-of-tree camera modules against the new kernel.)*
 
 ### Yocto Poky 7.3 *(Single-Flash Image)*
 
@@ -99,10 +103,10 @@ See [`docs/OS_SETUP.md`](docs/OS_SETUP.md) for manual flashing, cache reuse, and
 </picture>
 
 - **Hardware ISP vs. live FPS:** VISS0 executes 7 pixel stages by default (OTF DPC, 2D LSC, WB2, NSF4V, 6×6 FlexCFA, FlexCC 3×3 CCM + 513-pt LUT, 5×5 EE; plus optional GLBCE WDR at +15 µs for all 8 stages) and H3A 8×6 AE/AWB stats in **3.24 ms** silicon time (`1640×1232`). VISS0 (`PIPE0`) and MSC0 (`PIPE1`) use disjoint SL2 SRAM regions and execute **concurrently** on both Option 1 (R5F) and Option 2 (Pure Linux A72).
-- **Zero-copy local recording (`ai64-capture`, Pure Linux A72 + VXE384MP2 on Linux 7.3.5, 4-lane IMX477 @ 1050 MHz, 0 drops / 0 errors):**
-  - **4K UHD YUV (VPAC0 VISS0 / VISS0‖MSC0):** `4056×2288` `NV16` @ **51.43 fps** (`14.58 ms` HW); `4056×2288 → 3840×2160` `NV12` @ **39.66 fps** (`14.58 ms` VISS0 ‖ `21.69 ms` MSC0 w/ 2× UV stride-doubling, bit-exact chroma `UV row_diff=0.0000`); `4056×3040` 12.3 MP `NV16` @ **38.87 fps**.
-  - **1080p YUV (VPAC0 VISS0 / VISS0‖MSC0):** `2028×1128` `NV16` @ **203.80 fps** (`3.67 ms` HW); `2028×1128 → 1920×1080` `NV12` @ **123.21 fps** (`5.45 ms` MSC0).
-  - **Hardware H.264 (VXE384MP2 `vxe-enc.ko`):** `2028×1128 → 1920×1080` @ **58.19 fps** (zero-copy DMABUF, exact `1920×1080`); 4K-oversampled `4056×2288 → 1920×1080` @ **43.71 fps**; max-res 3.1 MP `4056×3040 → 2048×1536` @ **32.52 fps**; simultaneous dual-camera web H.264 recording on Pipe 0 + Pipe 1 (`csi0` `29.6 fps` + `csi1` `24.1 fps`) with live dual-cam MJPEG (`30.1 + 24.0 fps`) unaffected. *(J721E's VXE384MP2 silicon caps at `2048×2048` max for H.264 encode — VXD384 is 4K60 decode; for full 4K UHD recording on J721E, use `ai64-capture --mode nv16` / `--mode nv12`.)*
+- **Zero-copy local recording (`ai64-capture`, Pure Linux A72 + VXE384MP2 on Linux 7.3.5, 4-lane IMX477 @ 1050 MHz):** 1,000 frames per figure, measured with the sensor slowed to just below the pipeline's speed so that no frame is skipped or damaged. If the sensor runs faster than the pipeline, `ai64-capture` skips the frames it cannot use and reports possibly damaged ones as `bad_frames`.
+  - **4K UHD YUV (VPAC0 VISS0 / VISS0‖MSC0):** `4056×2288` `NV16` @ **68.00 fps** (`14.59 ms` HW); `4056×2288 → 3840×2160` `NV12` @ **45.74 fps** (`14.59 ms` VISS0 ‖ `21.69 ms` MSC0 w/ 2× UV stride-doubling, bit-exact chroma `UV row_diff=0.0000`); `4056×3040` 12.3 MP `NV16` @ **51.43 fps**.
+  - **1080p YUV (VPAC0 VISS0 / VISS0‖MSC0):** `2028×1128` `NV16` @ **239.82 fps** (`3.69 ms` HW, limited by the sensor); `2028×1128 → 1920×1080` `NV12` @ **180.89 fps** (`5.44 ms` MSC0).
+  - **Hardware H.264 (VXE384MP2 `vxe-enc.ko`):** `2028×1128 → 1920×1080` @ **58.09 fps** (zero-copy DMABUF, exact `1920×1080`); 4K-oversampled `4056×2288 → 1920×1080` @ **44.71 fps** (`43.45 fps` over a 3-minute run); max-res 3.1 MP `4056×3040 → 2048×1536` @ **33.61 fps**; simultaneous dual-camera web H.264 recording on Pipe 0 + Pipe 1 (`csi0` `29.2 fps` + `csi1` `24.1 fps`) with live dual-cam MJPEG (`30.1 + 24.0 fps`) unaffected. *(J721E's VXE384MP2 silicon caps at `2048×2048` max for H.264 encode — VXD384 is 4K60 decode; for full 4K UHD recording on J721E, use `ai64-capture --mode nv16` / `--mode nv12`.)*
 - **Full-res BGR throughput:** On Yocto 6.18 with cacheable `V4L2_MEMORY_FLAG_NON_COHERENT` capture buffers, `1640×1232 → BGR8` runs in **9.96 ms (100.3 FPS)** — **8.7× faster** than single-threaded OpenCV/NumPy software ISP (`86.91 ms`, `cv2.setNumThreads(1)`) in the same run.
 
 Deep dives: [`docs/VPAC_ISP_COMPARISON.md`](docs/VPAC_ISP_COMPARISON.md) (3-way benchmarks, reproduction commands, 13 V4L2 controls, silicon register quirks) · [`docs/CAMERAS.md`](docs/CAMERAS.md) (CSI0/CSI1 bring-up) · [`docs/OS_SETUP.md`](docs/OS_SETUP.md) (Debian vs. Yocto).
@@ -118,8 +122,8 @@ Both options compile the same OS-independent hardware engine (`drivers/vpac_viss
 | **Stock unmodified `sysfw.itb`?** | **Yes** (survives eMMC/U-Boot upgrades) | **No** — requires patching eMMC `sysfw.itb` |
 | **Hardware blocks exposed** | **VISS0 + H3A + MSC0** (concurrent, 2 V4L2 M2M devices) | **VISS0 + H3A + MSC0** (concurrent, 2 V4L2 M2M devices, `UTC1 ch 48..52`) |
 | **Debian zero-copy VISS0 (`1640×1232`)** | `3.40 ms` (`3.18 ms` silicon, `+0.17 ms` IPC) | `3.25 ms` (`3.20 ms` silicon) |
-| **Linux 7.3 concurrent 4K `NV16` / `NV12`** | `51.16` / `39.6+ fps` | `51.43` / **`39.66 fps`** (`203.8 fps` 1080p NV16) |
-| **Verified soak maturity** | **6.1M+ live dual-cam frames** (`0` errors) | **6,300+ live VISS0+MSC0+VXE384 frames** (`0` errors, `5c00000.r5f` offline) |
+| **Linux 7.3 concurrent 4K `NV16` / `NV12`** | `67.5` / `45.7 fps` | **`68.0`** / `45.7 fps` |
+| **Verified soak maturity** | **6.1M+ live dual-cam frames** (`0` errors) | **8,000-frame** 4K→1080p H.264 run and 200,000+ test frames compared bit for bit (`0` errors, `5c00000.r5f` offline) |
 | **When to pick it** | Default for daily use, zero bootloader edits | When `mcu2_0` must stay free for another real-time workload (0 R5F firmware) |
 
 ```mermaid
@@ -128,7 +132,7 @@ flowchart TB
 
   subgraph Opt1["Option 1 (Recommended · Stock sysfw.itb)"]
     K1["drivers/vpac_viss_r5f<br/>ti_vpac_viss_r5f.ko"]
-    R5["firmware/vpac_viss_r5f<br/>~32 KB Bare-Metal R5F (mcu2_0)<br/>SHM 0xA2000000 · UTC1 ch 0..4"]
+    R5["firmware/vpac_viss_r5f<br/>~35 KB Bare-Metal R5F (mcu2_0)<br/>SHM 0xA2000000 · UTC1 ch 0..4"]
     K1 <-->|"Non-cacheable doorbell"| R5
   end
 

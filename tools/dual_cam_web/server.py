@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import json
 import mimetypes
 import os
 import queue
+import shutil
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -70,6 +73,7 @@ from vpac_m2m import (
     VpacVissM2M,
     VxeH264Enc,
     compute_flat_field_lsc,
+    enum_capture_fourccs,
     find_vpac_m2m_device,
     find_vpac_msc_device,
     find_vxe_enc_device,
@@ -95,6 +99,27 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATE_DIR = Path(__file__).resolve().parent / "state"
 SETTINGS_FILE = STATE_DIR / "settings.json"
 _STATE_LOCK = threading.Lock()
+
+# Private 0700 recording directory with bounded size and free-space guard
+_REC_DIR_ENV = os.environ.get("AI64_REC_DIR", "").strip()
+if _REC_DIR_ENV:
+    REC_DIR = Path(_REC_DIR_ENV)
+    REC_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(REC_DIR, 0o700)
+else:
+    REC_DIR = Path(tempfile.mkdtemp(prefix="ai64-rec-"))
+    atexit.register(lambda: shutil.rmtree(REC_DIR, ignore_errors=True))
+
+MAX_REC_BYTES = max(16, int(os.environ.get("AI64_MAX_REC_MB", "256"))) * 1024 * 1024
+MIN_FREE_BYTES = max(64, int(os.environ.get("AI64_MIN_FREE_MB", "200"))) * 1024 * 1024
+
+
+def _dir_free_bytes(path: Path) -> int:
+    try:
+        st = os.statvfs(str(path))
+        return int(st.f_bavail) * int(st.f_frsize)
+    except OSError:
+        return 0
 
 IMX477_MODES: dict[str, dict[str, Any]] = {
     "4056x3040": {
@@ -311,8 +336,18 @@ class CameraWorker:
             self.port_label = info.cam_id.upper()
             self.shutter_type = "Rolling shutter (4-lane)"
             self.bit_depth = 10
+            supported_fourccs = enum_capture_fourccs(info.video_dev)
+            self._supported_mode_ids: set[str] = {
+                k
+                for k, v in IMX477_MODES.items()
+                if (not supported_fourccs) or (str(v.get("fourcc", "RG10")) in supported_fourccs)
+            }
+            if not self._supported_mode_ids:
+                self._supported_mode_ids = {"4056x3040"}
             self.available_modes = [
-                {"id": k, "label": v["label"]} for k, v in IMX477_MODES.items()
+                {"id": k, "label": v["label"]}
+                for k, v in IMX477_MODES.items()
+                if k in self._supported_mode_ids
             ]
             self.default_dpc_strength = 30
             self.default_exposure = mcfg["default_exposure"]
@@ -386,7 +421,7 @@ class CameraWorker:
         self._msc: Optional[VpacMscM2M] = None
         self._vxe: Optional[VxeH264Enc] = None
         self._rec_file: Optional[Any] = None
-        self._rec_path: Path = Path(f"/tmp/rec_{self.info.cam_id}.h264")
+        self._rec_path: Path = REC_DIR / f"rec_{self.info.cam_id}.h264"
         self._rec_want: Optional[dict[str, Any]] = None
         self.vxe_available: bool = find_vxe_enc_device() is not None
         self.recording: bool = False
@@ -489,7 +524,7 @@ class CameraWorker:
         st = all_state.get(self.info.cam_id)
         legacy_driver = "imx219" if self.info.cam_id == "csi0" else "vd56g3"
         if isinstance(st, dict) and st.get("driver", legacy_driver) == self.info.driver:
-            if self.is_imx477 and st.get("sensor_mode") in IMX477_MODES:
+            if self.is_imx477 and st.get("sensor_mode") in getattr(self, "_supported_mode_ids", IMX477_MODES):
                 self._apply_imx477_mode_params_unlocked(str(st["sensor_mode"]))
             prev_bits = int(st.get("bit_depth", 10 if self.is_sw_ae else 8))
             s = st.get("settings")
@@ -716,6 +751,52 @@ class CameraWorker:
             self._rec_file = None
         self.recording = False
 
+    def _handle_rec_request(self, msc: Optional[VpacMscM2M]) -> None:
+        with self._lock:
+            rec_req = self._rec_want
+            self._rec_want = None
+        if rec_req is None:
+            return
+        act = rec_req.get("action")
+        if act == "start":
+            self._stop_recording_unlocked()
+            if msc is None or not msc.cap_dmabuf_fds:
+                with self._lock:
+                    self.rec_error = "VPAC MSC0 DMABUF pipeline not active"
+                return
+            if _dir_free_bytes(REC_DIR) < MIN_FREE_BYTES:
+                with self._lock:
+                    self.rec_error = "Insufficient free space for recording"
+                return
+            try:
+                br = max(500_000, min(50_000_000, int(rec_req.get("bitrate", 12_000_000))))
+                rfps = max(10, min(60, int(round(self.fps or 30))))
+                self._vxe = VxeH264Enc(
+                    width=msc.out_width,
+                    height=msc.out_height,
+                    fps=rfps,
+                    bitrate=br,
+                    in_count=len(msc.cap_dmabuf_fds),
+                    cap_count=4,
+                )
+                # New inode, so a download of the previous recording is not truncated
+                self._rec_path.unlink(missing_ok=True)
+                fd = os.open(str(self._rec_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                self._rec_file = os.fdopen(fd, "wb")
+                with self._lock:
+                    self.recording = True
+                    self.rec_frames = 0
+                    self.rec_bytes = 0
+                    self.rec_fps = 0.0
+                    self._rec_t0 = time.monotonic()
+                    self.rec_error = None
+            except Exception as rec_exc:
+                self._stop_recording_unlocked()
+                with self._lock:
+                    self.rec_error = str(rec_exc)
+        elif act == "stop":
+            self._stop_recording_unlocked()
+
     def _close_stream_pipeline(self) -> None:
         if self._enc_thread is not None and self._enc_thread.is_alive():
             try:
@@ -750,46 +831,21 @@ class CameraWorker:
             item = self._enc_queue.get()
             if item is None:
                 break
+            if isinstance(item, tuple) and len(item) == 2 and item[0] == "ctrl":
+                self._handle_rec_request(self._msc)
+                continue
+
             viss_slot, settings_copy, want_snap, stats, vpac_ms, t_viss_start = item
+            sc_mm = None
+            msc_ms = 0.0
+            hw_bgr_full: Optional[np.ndarray] = None
+            vpac = self._vpac
+            msc = self._msc
             try:
-                vpac = self._vpac
-                msc = self._msc
                 if vpac is None or msc is None:
                     continue
 
-                # Handle start/stop hardware H.264 recording requests on this thread
-                with self._lock:
-                    rec_req = self._rec_want
-                    self._rec_want = None
-                if rec_req is not None:
-                    act = rec_req.get("action")
-                    if act == "start":
-                        self._stop_recording_unlocked()
-                        try:
-                            br = int(rec_req.get("bitrate", 12_000_000))
-                            rfps = max(10, min(60, int(round(self.fps or 30))))
-                            self._vxe = VxeH264Enc(
-                                width=msc.out_width,
-                                height=msc.out_height,
-                                fps=rfps,
-                                bitrate=br,
-                                in_count=len(msc.cap_dmabuf_fds),
-                                cap_count=4,
-                            )
-                            self._rec_file = open(self._rec_path, "wb")
-                            with self._lock:
-                                self.recording = True
-                                self.rec_frames = 0
-                                self.rec_bytes = 0
-                                self.rec_fps = 0.0
-                                self._rec_t0 = time.monotonic()
-                                self.rec_error = None
-                        except Exception as rec_exc:
-                            self._stop_recording_unlocked()
-                            with self._lock:
-                                self.rec_error = str(rec_exc)
-                    elif act == "stop":
-                        self._stop_recording_unlocked()
+                self._handle_rec_request(msc)
 
                 t_m0 = time.perf_counter()
                 sc_mm = msc.scale_dmabuf(
@@ -797,7 +853,6 @@ class CameraWorker:
                 )
                 msc_ms = (time.perf_counter() - t_m0) * 1000.0
 
-                hw_bgr_full: Optional[np.ndarray] = None
                 if want_snap:
                     cap_mm = vpac._cap_mms[viss_slot]
                     if self._viss_out_fourcc == "NV12":
@@ -809,9 +864,18 @@ class CameraWorker:
                             _nv16_to_bgr(cap_mm, self.width, self.height), settings_copy
                         )
                     self._want_snapshot.clear()
+            except Exception as stage2_exc:
+                sys.stderr.write(f"[{self.info.cam_id}] Stage-2 MSC error: {stage2_exc}\n")
+                self._stop_recording_unlocked()
+                with self._lock:
+                    self.rec_error = str(stage2_exc)
+                continue
             finally:
                 # Release VISS0 ping-pong slot IMMEDIATELY as soon as MSC0 finishes reading it!
                 self._enc_slot_free[viss_slot].set()
+
+            if sc_mm is None or msc is None:
+                continue
 
             # Stage 2b: Hardware VXE384 H.264 encode (zero-copy DMABUF from MSC0)
             if self._vxe is not None and self._rec_file is not None and msc.cap_dmabuf_fds:
@@ -820,14 +884,22 @@ class CameraWorker:
                         msc.cap_dmabuf_fds[msc_slot], in_index=msc_slot
                     )
                     if h264_chunk:
-                        self._rec_file.write(h264_chunk)
-                        now_r = time.monotonic()
-                        with self._lock:
-                            self.rec_frames += 1
-                            self.rec_bytes += len(h264_chunk)
-                            dt_r = now_r - self._rec_t0
-                            if dt_r > 0.1:
-                                self.rec_fps = round(self.rec_frames / dt_r, 1)
+                        next_bytes = self.rec_bytes + len(h264_chunk)
+                        if next_bytes > MAX_REC_BYTES or _dir_free_bytes(REC_DIR) < MIN_FREE_BYTES:
+                            self._stop_recording_unlocked()
+                            with self._lock:
+                                self.rec_error = (
+                                    f"Recording stopped at limit ({MAX_REC_BYTES // (1024 * 1024)} MiB / free-space guard)"
+                                )
+                        else:
+                            self._rec_file.write(h264_chunk)
+                            now_r = time.monotonic()
+                            with self._lock:
+                                self.rec_frames += 1
+                                self.rec_bytes = next_bytes
+                                dt_r = now_r - self._rec_t0
+                                if dt_r > 0.1:
+                                    self.rec_fps = round(self.rec_frames / dt_r, 1)
                 except Exception as enc_exc:
                     sys.stderr.write(f"[{self.info.cam_id}] VXE H.264 encode error: {enc_exc}\n")
                     self._stop_recording_unlocked()
@@ -835,13 +907,19 @@ class CameraWorker:
                         self.rec_error = str(enc_exc)
 
             # Stage 2c: Encode preview JPEG ONLY when a browser viewer is connected (or every 0.5s idle)
-            now_j = time.monotonic()
-            need_jpg = (self._viewers > 0) or ((now_j - last_idle_jpg) >= 0.5)
-            jpg_bytes: Optional[bytes] = None
-            if need_jpg:
-                jpg_bytes = _encode_nv12_jpeg(sc_mm, msc.out_width, msc.out_height, settings_copy, self.isp)
-                if self._viewers == 0:
-                    last_idle_jpg = now_j
+            try:
+                now_j = time.monotonic()
+                with self._lock:
+                    viewers = self._viewers
+                need_jpg = (viewers > 0) or ((now_j - last_idle_jpg) >= 0.5)
+                jpg_bytes: Optional[bytes] = None
+                if need_jpg:
+                    jpg_bytes = _encode_nv12_jpeg(sc_mm, msc.out_width, msc.out_height, settings_copy, self.isp)
+                    if viewers == 0:
+                        last_idle_jpg = now_j
+            except Exception as jpg_exc:
+                sys.stderr.write(f"[{self.info.cam_id}] JPEG encode error: {jpg_exc}\n")
+                jpg_bytes = None
 
             proc_ms = (time.perf_counter() - t_viss_start) * 1000.0
             msc_slot ^= 1
@@ -860,332 +938,343 @@ class CameraWorker:
                 self._cond.notify_all()
 
     def _run(self) -> None:
-        try:
-            self._open_pipeline()
+        backoff_s = 1.0
+        while not self._stop_event.is_set():
+            try:
+                self._open_pipeline()
+                backoff_s = 1.0
 
-            with self._lock:
-                self.status = "streaming"
-                self.error = None
-
-            last_t = time.monotonic()
-            cached_stats = FrameStats()
-            viss_slot = 0
-            while not self._stop_event.is_set():
-                if self.paused:
-                    with self._lock:
-                        self.status = "paused"
-                        self.fps = 0.0
-                    time.sleep(0.05)
-                    last_t = time.monotonic()
-                    continue
-                elif self.status == "paused":
-                    with self._lock:
-                        self.status = "streaming"
-
-                # Handle live sensor resolution mode switching (IMX477 6 modes)
                 with self._lock:
-                    pending_mode = self._pending_mode
-                    self._pending_mode = None
-                if pending_mode is not None and self.is_imx477 and pending_mode in IMX477_MODES:
-                    try:
-                        self._close_stream_pipeline()
+                    self.status = "streaming"
+                    self.error = None
+
+                last_t = time.monotonic()
+                cached_stats = FrameStats()
+                viss_slot = 0
+                while not self._stop_event.is_set():
+                    if self.paused:
                         with self._lock:
-                            self._apply_imx477_mode_params_unlocked(pending_mode)
+                            self.status = "paused"
                             self.fps = 0.0
-                            self.hw_vpac_ms = 0.0
-                            self.hw_msc_ms = 0.0
-                            self.latest_hw_bgr = None
-                            self.latest_raw = None
-                            self._persist_unlocked()
-                        self._open_pipeline()
+                        time.sleep(0.05)
                         last_t = time.monotonic()
-                    except Exception as mode_exc:
-                        sys.stderr.write(f"[{self.info.cam_id}] mode switch to {pending_mode} failed: {mode_exc}\n")
+                        continue
+                    elif self.status == "paused":
                         with self._lock:
-                            self.status = "error"
-                            self.error = str(mode_exc)
-                        break
+                            self.status = "streaming"
 
-                # Handle grabbed sensor controls (VD66GY test_pattern requires stream stop/start)
-                with self._lock:
-                    pending_tp = self._pending_test_pattern
-                    self._pending_test_pattern = None
-                if pending_tp is not None and (not self.is_sw_ae) and self._subdev is not None:
-                    try:
-                        self._cap.close()
-                        ok_tp = self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, pending_tp)
-                        self._cap.open_and_start()
-                        with self._lock:
-                            if ok_tp:
-                                self.test_pattern = pending_tp
-                            else:
-                                cur_tp = self._subdev.get_ctrl(V4L2_CID_TEST_PATTERN)
-                                if cur_tp is not None:
-                                    self.test_pattern = cur_tp
-                        last_t = time.monotonic()
-                    except Exception as tp_exc:
-                        sys.stderr.write(f"[{self.info.cam_id}] test_pattern switch failed: {tp_exc}\n")
-
-                grabbed = self._cap.grab_frame(timeout_s=1.5)
-                if grabbed is None:
+                    # Handle live sensor resolution mode switching (IMX477 6 modes)
                     with self._lock:
-                        self.timeout_count += 1
-                    continue
-
-                buf_idx, mm, nbytes, dmabuf_fd = grabbed
-                raw: Optional[bytes] = None
-                hw_bgr_full: Optional[np.ndarray] = None
-                vpac_ms = 0.0
-                msc_ms = 0.0
-                pipelined = False
-                ok = False
-                jpg_bytes: Optional[bytes] = None
-                try:
-                    now = time.monotonic()
-                    dt = now - last_t
-                    last_t = now
-                    inst_fps = 1.0 / max(dt, 1e-4)
-
-                    with self._lock:
-                        settings_copy = IspSettings(**self.settings.__dict__)
-                        ae_on = self.ae_enabled
-                        ae_target = self.ae_target
-                        use_hw = self.hw_isp_enabled and (self._vpac is not None) and (dmabuf_fd >= 0)
-                        lsc_clear_req = self._pending_lsc_clear
-                        self._pending_lsc_clear = False
-
-                    # Handle one-click Flat-Field 2D LSC calibration directly on the live Bayer frame
-                    if self._want_lsc_cal.is_set() and self._vpac is not None:
+                        pending_mode = self._pending_mode
+                        self._pending_mode = None
+                    if pending_mode is not None and self.is_imx477 and pending_mode in IMX477_MODES:
                         try:
-                            cal_raw = bytes(memoryview(mm)[:nbytes])
-                            self._lsc_gen += 1
-                            tbl, summary = compute_flat_field_lsc(
-                                cal_raw,
-                                self.width,
-                                self.height,
-                                bits=self.bit_depth,
-                                black_level=settings_copy.black_level,
-                                gen=self._lsc_gen,
-                            )
-                            self._vpac.set_lsc_table(tbl)
-                            _atomic_write_bytes(self._lsc_path, tbl)
+                            self._close_stream_pipeline()
                             with self._lock:
-                                self.settings.lsc_calibrated = True
-                                self.settings.lsc_strength = 100
-                                settings_copy.lsc_calibrated = True
-                                settings_copy.lsc_strength = 100
-                                self._lsc_cal_summary = summary
-                                self._lsc_cal_error = None
+                                self._apply_imx477_mode_params_unlocked(pending_mode)
+                                self.fps = 0.0
+                                self.hw_vpac_ms = 0.0
+                                self.hw_msc_ms = 0.0
+                                self.latest_hw_bgr = None
+                                self.latest_raw = None
                                 self._persist_unlocked()
-                        except Exception as cal_exc:
+                            self._open_pipeline()
+                            last_t = time.monotonic()
+                        except Exception as mode_exc:
+                            sys.stderr.write(f"[{self.info.cam_id}] mode switch to {pending_mode} failed: {mode_exc}\n")
                             with self._lock:
-                                self._lsc_cal_summary = None
-                                self._lsc_cal_error = str(cal_exc)
-                        finally:
-                            self._want_lsc_cal.clear()
-                            self._lsc_cal_done.set()
+                                self.status = "error"
+                                self.error = str(mode_exc)
+                            break
 
-                    if lsc_clear_req and self._vpac is not None:
+                    # Handle grabbed sensor controls (VD66GY test_pattern requires stream stop/start)
+                    with self._lock:
+                        pending_tp = self._pending_test_pattern
+                        self._pending_test_pattern = None
+                    if pending_tp is not None and (not self.is_sw_ae) and self._subdev is not None:
                         try:
-                            self._vpac.set_lsc_table(None)
-                        except Exception:
-                            pass
-
-                    t_proc0 = time.perf_counter()
-                    if use_hw and self._vpac is not None:
-                        cur_rg = self.isp.awb_r if settings_copy.awb else settings_copy.r_gain
-                        cur_bg = self.isp.awb_b if settings_copy.awb else settings_copy.b_gain
-                        cur_gg = wb_highlight_global_gain(cur_rg, cur_bg)
-                        self._vpac.set_isp_params(
-                            r_gain=cur_rg,
-                            b_gain=cur_bg,
-                            global_gain=cur_gg,
-                            black_level=settings_copy.black_level,
-                            gamma=settings_copy.gamma,
-                            contrast=settings_copy.contrast,
-                            saturation=settings_copy.saturation,
-                            sharpness=settings_copy.ee_strength,
-                            nsf4_strength=settings_copy.nsf4_strength,
-                            dpc_strength=settings_copy.dpc_strength,
-                            lsc_strength=settings_copy.lsc_strength,
-                            glbce_strength=settings_copy.glbce_strength,
-                            ccm=settings_copy.ccm_enable,
-                        )
-
-                        use_async_enc = (
-                            self._enc_thread is not None
-                            and self._enc_thread.is_alive()
-                            and self._msc is not None
-                        )
-                        cur_slot = viss_slot if use_async_enc else 0
-                        if use_async_enc:
-                            self._enc_slot_free[cur_slot].wait(timeout=1.0)
-                            self._enc_slot_free[cur_slot].clear()
-
-                        t_hw0 = time.perf_counter()
-                        cap_mm = self._vpac.process_dmabuf(
-                            dmabuf_fd, buf_index=buf_idx, cap_index=cur_slot
-                        )
-                        vpac_ms = (time.perf_counter() - t_hw0) * 1000.0
-
-                        # Read Hardware VISS0 H3A 8x6 AE/AWB stats (0% A72 pixel touch!)
-                        if (self.frame_count % 2 == 0) or (self.frame_count < 4):
-                            h3a = self._vpac.get_h3a_stats()
-                            if h3a is not None:
-                                ae_luma, awb_r, awb_g, awb_b, p99, clip_pct = compute_h3a_stats(
-                                    h3a,
-                                    settings_copy.black_level,
-                                    self.bit_depth,
-                                    settings_copy.ae_metering,
-                                )
-                                r_gain, b_gain = self.isp._update_awb(awb_r, awb_g, awb_b, settings_copy)
-                                cached_stats = FrameStats(
-                                    mean_luma=round(ae_luma, 4),
-                                    p99_luma=round(p99, 4),
-                                    clip_pct=round(clip_pct, 2),
-                                    r_gain=round(r_gain, 3),
-                                    g_gain=1.0,
-                                    b_gain=round(b_gain, 3),
-                                )
-                                self.h3a_active = True
-                        stats = cached_stats
-
-                        if use_async_enc:
-                            # Hand completed VISS0 buffer to concurrent Stage-2 MSC0 + JPEG/H.264 thread
-                            want_snap = self._want_snapshot.is_set()
-                            self._enc_queue.put(
-                                (cur_slot, settings_copy, want_snap, stats, vpac_ms, t_proc0)
-                            )
-                            viss_slot ^= 1
-                            pipelined = True
-                            ok = True
-                        elif self._msc is not None and self._viss_out_fourcc in ("NV12", "NV16"):
-                            t_m0 = time.perf_counter()
-                            sc_mm = self._msc.scale_dmabuf(self._vpac.cap_dmabuf_fd)
-                            msc_ms = (time.perf_counter() - t_m0) * 1000.0
-                            ow, oh = self._msc.out_width, self._msc.out_height
-                            jpg_bytes = _encode_nv12_jpeg(sc_mm, ow, oh, settings_copy, self.isp)
-                            ok = jpg_bytes is not None
-
-                            if self._want_snapshot.is_set():
-                                if self._viss_out_fourcc == "NV12":
-                                    hw_bgr_full = self.isp._apply_flips(
-                                        _nv12_to_bgr(cap_mm, self.width, self.height), settings_copy
-                                    )
+                            self._cap.close()
+                            ok_tp = self._subdev.set_ctrl(V4L2_CID_TEST_PATTERN, pending_tp)
+                            self._cap.open_and_start()
+                            with self._lock:
+                                if ok_tp:
+                                    self.test_pattern = pending_tp
                                 else:
-                                    hw_bgr_full = self.isp._apply_flips(
-                                        _nv16_to_bgr(cap_mm, self.width, self.height), settings_copy
-                                    )
-                                self._want_snapshot.clear()
-                        else:
-                            # Fallback YUYV preview path if MSC0 is unavailable
-                            yuyv_u32 = np.frombuffer(
-                                cap_mm, dtype=np.uint32, count=(self.width * self.height) // 2
-                            ).reshape((self.height, self.width // 2))
-                            sub_yuyv = np.ascontiguousarray(yuyv_u32[::2, ::2]).view(np.uint8).reshape(
-                                (self.height // 2, self.width // 2, 2)
+                                    cur_tp = self._subdev.get_ctrl(V4L2_CID_TEST_PATTERN)
+                                    if cur_tp is not None:
+                                        self.test_pattern = cur_tp
+                            last_t = time.monotonic()
+                        except Exception as tp_exc:
+                            sys.stderr.write(f"[{self.info.cam_id}] test_pattern switch failed: {tp_exc}\n")
+
+                    grabbed = self._cap.grab_frame(timeout_s=1.5)
+                    if grabbed is None:
+                        with self._lock:
+                            self.timeout_count += 1
+                        continue
+
+                    buf_idx, mm, nbytes, dmabuf_fd = grabbed
+                    raw: Optional[bytes] = None
+                    hw_bgr_full: Optional[np.ndarray] = None
+                    vpac_ms = 0.0
+                    msc_ms = 0.0
+                    pipelined = False
+                    ok = False
+                    jpg_bytes: Optional[bytes] = None
+                    try:
+                        now = time.monotonic()
+                        dt = now - last_t
+                        last_t = now
+                        inst_fps = 1.0 / max(dt, 1e-4)
+
+                        with self._lock:
+                            settings_copy = IspSettings(**self.settings.__dict__)
+                            ae_on = self.ae_enabled
+                            ae_target = self.ae_target
+                            use_hw = self.hw_isp_enabled and (self._vpac is not None) and (dmabuf_fd >= 0)
+                            lsc_clear_req = self._pending_lsc_clear
+                            self._pending_lsc_clear = False
+
+                        # Handle one-click Flat-Field 2D LSC calibration directly on the live Bayer frame
+                        if self._want_lsc_cal.is_set() and self._vpac is not None:
+                            try:
+                                cal_raw = bytes(memoryview(mm)[:nbytes])
+                                self._lsc_gen += 1
+                                tbl, summary = compute_flat_field_lsc(
+                                    cal_raw,
+                                    self.width,
+                                    self.height,
+                                    bits=self.bit_depth,
+                                    black_level=settings_copy.black_level,
+                                    gen=self._lsc_gen,
+                                )
+                                self._vpac.set_lsc_table(tbl)
+                                _atomic_write_bytes(self._lsc_path, tbl)
+                                with self._lock:
+                                    self.settings.lsc_calibrated = True
+                                    self.settings.lsc_strength = 100
+                                    settings_copy.lsc_calibrated = True
+                                    settings_copy.lsc_strength = 100
+                                    self._lsc_cal_summary = summary
+                                    self._lsc_cal_error = None
+                                    self._persist_unlocked()
+                            except Exception as cal_exc:
+                                with self._lock:
+                                    self._lsc_cal_summary = None
+                                    self._lsc_cal_error = str(cal_exc)
+                            finally:
+                                self._want_lsc_cal.clear()
+                                self._lsc_cal_done.set()
+
+                        if lsc_clear_req and self._vpac is not None:
+                            try:
+                                self._vpac.set_lsc_table(None)
+                            except Exception:
+                                pass
+
+                        t_proc0 = time.perf_counter()
+                        if use_hw and self._vpac is not None:
+                            cur_rg = self.isp.awb_r if settings_copy.awb else settings_copy.r_gain
+                            cur_bg = self.isp.awb_b if settings_copy.awb else settings_copy.b_gain
+                            cur_gg = wb_highlight_global_gain(cur_rg, cur_bg)
+                            self._vpac.set_isp_params(
+                                r_gain=cur_rg,
+                                b_gain=cur_bg,
+                                global_gain=cur_gg,
+                                black_level=settings_copy.black_level,
+                                gamma=settings_copy.gamma,
+                                contrast=settings_copy.contrast,
+                                saturation=settings_copy.saturation,
+                                sharpness=settings_copy.ee_strength,
+                                nsf4_strength=settings_copy.nsf4_strength,
+                                dpc_strength=settings_copy.dpc_strength,
+                                lsc_strength=settings_copy.lsc_strength,
+                                glbce_strength=settings_copy.glbce_strength,
+                                ccm=settings_copy.ccm_enable,
                             )
-                            del yuyv_u32
-                            bgr = cv2.cvtColor(sub_yuyv, cv2.COLOR_YUV2BGR_YUYV)
-                            bgr = self.isp._apply_flips(bgr, settings_copy)
+
+                            use_async_enc = (
+                                self._enc_thread is not None
+                                and self._enc_thread.is_alive()
+                                and self._msc is not None
+                            )
+                            cur_slot = viss_slot if use_async_enc else 0
+                            if use_async_enc:
+                                if not self._enc_slot_free[cur_slot].wait(timeout=1.0):
+                                    with self._lock:
+                                        self.timeout_count += 1
+                                    continue
+                                self._enc_slot_free[cur_slot].clear()
+
+                            t_hw0 = time.perf_counter()
+                            cap_mm = self._vpac.process_dmabuf(
+                                dmabuf_fd, buf_index=buf_idx, cap_index=cur_slot
+                            )
+                            vpac_ms = (time.perf_counter() - t_hw0) * 1000.0
+
+                            # Read Hardware VISS0 H3A 8x6 AE/AWB stats (0% A72 pixel touch!)
+                            if (self.frame_count % 2 == 0) or (self.frame_count < 4):
+                                h3a = self._vpac.get_h3a_stats()
+                                if h3a is not None:
+                                    ae_luma, awb_r, awb_g, awb_b, p99, clip_pct = compute_h3a_stats(
+                                        h3a,
+                                        settings_copy.black_level,
+                                        self.bit_depth,
+                                        settings_copy.ae_metering,
+                                    )
+                                    r_gain, b_gain = self.isp._update_awb(awb_r, awb_g, awb_b, settings_copy)
+                                    cached_stats = FrameStats(
+                                        mean_luma=round(ae_luma, 4),
+                                        p99_luma=round(p99, 4),
+                                        clip_pct=round(clip_pct, 2),
+                                        r_gain=round(r_gain, 3),
+                                        g_gain=1.0,
+                                        b_gain=round(b_gain, 3),
+                                    )
+                                    self.h3a_active = True
+                            stats = cached_stats
+
+                            if use_async_enc:
+                                # Hand completed VISS0 buffer to concurrent Stage-2 MSC0 + JPEG/H.264 thread
+                                want_snap = self._want_snapshot.is_set()
+                                self._enc_queue.put(
+                                    (cur_slot, settings_copy, want_snap, stats, vpac_ms, t_proc0)
+                                )
+                                viss_slot ^= 1
+                                pipelined = True
+                                ok = True
+                            elif self._msc is not None and self._viss_out_fourcc in ("NV12", "NV16"):
+                                t_m0 = time.perf_counter()
+                                sc_mm = self._msc.scale_dmabuf(self._vpac.cap_dmabuf_fd)
+                                msc_ms = (time.perf_counter() - t_m0) * 1000.0
+                                ow, oh = self._msc.out_width, self._msc.out_height
+                                jpg_bytes = _encode_nv12_jpeg(sc_mm, ow, oh, settings_copy, self.isp)
+                                ok = jpg_bytes is not None
+
+                                if self._want_snapshot.is_set():
+                                    if self._viss_out_fourcc == "NV12":
+                                        hw_bgr_full = self.isp._apply_flips(
+                                            _nv12_to_bgr(cap_mm, self.width, self.height), settings_copy
+                                        )
+                                    else:
+                                        hw_bgr_full = self.isp._apply_flips(
+                                            _nv16_to_bgr(cap_mm, self.width, self.height), settings_copy
+                                        )
+                                    self._want_snapshot.clear()
+                            else:
+                                # Fallback YUYV preview path if MSC0 is unavailable
+                                yuyv_u32 = np.frombuffer(
+                                    cap_mm, dtype=np.uint32, count=(self.width * self.height) // 2
+                                ).reshape((self.height, self.width // 2))
+                                sub_yuyv = np.ascontiguousarray(yuyv_u32[::2, ::2]).view(np.uint8).reshape(
+                                    (self.height // 2, self.width // 2, 2)
+                                )
+                                del yuyv_u32
+                                bgr = cv2.cvtColor(sub_yuyv, cv2.COLOR_YUV2BGR_YUYV)
+                                bgr = self.isp._apply_flips(bgr, settings_copy)
+                                ok_e, jpg_buf = cv2.imencode(
+                                    ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), settings_copy.jpeg_quality]
+                                )
+                                ok = ok_e
+                                jpg_bytes = jpg_buf.tobytes() if ok_e else None
+
+                                if self._want_snapshot.is_set():
+                                    yuyv_full = np.frombuffer(
+                                        cap_mm, dtype=np.uint8, count=self.width * self.height * 2
+                                    ).reshape((self.height, self.width, 2))
+                                    hw_bgr_full = self.isp._apply_flips(
+                                        cv2.cvtColor(yuyv_full, cv2.COLOR_YUV2BGR_YUYV), settings_copy
+                                    )
+                                    del yuyv_full
+                                    self._want_snapshot.clear()
+                        else:
+                            self.h3a_active = False
+                            raw = bytes(memoryview(mm)[:nbytes])
+                            bgr, stats = self.isp.process_preview(raw, self.width, self.height, settings_copy)
                             ok_e, jpg_buf = cv2.imencode(
                                 ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), settings_copy.jpeg_quality]
                             )
                             ok = ok_e
                             jpg_bytes = jpg_buf.tobytes() if ok_e else None
 
-                            if self._want_snapshot.is_set():
-                                yuyv_full = np.frombuffer(
-                                    cap_mm, dtype=np.uint8, count=self.width * self.height * 2
-                                ).reshape((self.height, self.width, 2))
-                                hw_bgr_full = self.isp._apply_flips(
-                                    cv2.cvtColor(yuyv_full, cv2.COLOR_YUV2BGR_YUYV), settings_copy
-                                )
-                                del yuyv_full
-                                self._want_snapshot.clear()
-                    else:
-                        self.h3a_active = False
-                        raw = bytes(memoryview(mm)[:nbytes])
-                        bgr, stats = self.isp.process_preview(raw, self.width, self.height, settings_copy)
-                        ok_e, jpg_buf = cv2.imencode(
-                            ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), settings_copy.jpeg_quality]
-                        )
-                        ok = ok_e
-                        jpg_bytes = jpg_buf.tobytes() if ok_e else None
+                        proc_ms = (time.perf_counter() - t_proc0) * 1000.0
+                    finally:
+                        self._cap.release_frame(buf_idx)
 
-                    proc_ms = (time.perf_counter() - t_proc0) * 1000.0
-                finally:
-                    self._cap.release_frame(buf_idx)
+                    if not ok:
+                        continue
 
-                if not ok:
-                    continue
-
-                # Run software AE for Sony IMX219/IMX477 or read back hardware AE telemetry for VD66GY
-                if self.is_sw_ae and ae_on and self.sw_ae is not None and self._subdev is not None:
-                    self.sw_ae.target_luma = ae_target
-                    if isinstance(self.sw_ae, Imx477SoftwareAE):
-                        self.sw_ae.fast_fps = self.fast_fps
-                    changed, exp, vblank, again, dgain = self.sw_ae.step(stats.mean_luma, stats.p99_luma)
-                    if changed:
-                        # Update vblank before exposure when raising vblank
-                        if vblank > self.vblank:
-                            ok_vb = self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
-                            ok_ex = self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
-                        else:
-                            ok_ex = self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
-                            ok_vb = self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
-                        ok_ag = self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, again)
-                        ok_dg = self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, dgain)
+                    # Run software AE for Sony IMX219/IMX477 or read back hardware AE telemetry for VD66GY
+                    if self.is_sw_ae and ae_on and self.sw_ae is not None and self._subdev is not None:
+                        self.sw_ae.target_luma = ae_target
+                        if isinstance(self.sw_ae, Imx477SoftwareAE):
+                            self.sw_ae.fast_fps = self.fast_fps
+                        changed, exp, vblank, again, dgain = self.sw_ae.step(stats.mean_luma, stats.p99_luma)
+                        if changed:
+                            # Update vblank before exposure when raising vblank
+                            if vblank > self.vblank:
+                                ok_vb = self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
+                                ok_ex = self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
+                            else:
+                                ok_ex = self._subdev.set_ctrl(V4L2_CID_EXPOSURE, exp)
+                                ok_vb = self._subdev.set_ctrl(V4L2_CID_VBLANK, vblank)
+                            ok_ag = self._subdev.set_ctrl(V4L2_CID_ANALOGUE_GAIN, again)
+                            ok_dg = self._subdev.set_ctrl(V4L2_CID_DIGITAL_GAIN, dgain)
+                            with self._lock:
+                                if ok_ex:
+                                    self.exposure = exp
+                                if ok_vb:
+                                    self.vblank = vblank
+                                if ok_ag:
+                                    self.analogue_gain = again
+                                if ok_dg:
+                                    self.digital_gain = dgain
+                    elif (not self.is_sw_ae) and self._subdev is not None and (self.frame_count % 12 == 0):
+                        hw_exp = self._subdev.get_ctrl(V4L2_CID_EXPOSURE)
+                        hw_again = self._subdev.get_ctrl(V4L2_CID_ANALOGUE_GAIN)
+                        hw_dgain = self._subdev.get_ctrl(V4L2_CID_DIGITAL_GAIN)
                         with self._lock:
-                            if ok_ex:
-                                self.exposure = exp
-                            if ok_vb:
-                                self.vblank = vblank
-                            if ok_ag:
-                                self.analogue_gain = again
-                            if ok_dg:
-                                self.digital_gain = dgain
-                elif (not self.is_sw_ae) and self._subdev is not None and (self.frame_count % 12 == 0):
-                    hw_exp = self._subdev.get_ctrl(V4L2_CID_EXPOSURE)
-                    hw_again = self._subdev.get_ctrl(V4L2_CID_ANALOGUE_GAIN)
-                    hw_dgain = self._subdev.get_ctrl(V4L2_CID_DIGITAL_GAIN)
-                    with self._lock:
-                        if hw_exp is not None:
-                            self.exposure = hw_exp
-                        if hw_again is not None:
-                            self.analogue_gain = hw_again
-                        if hw_dgain is not None:
-                            self.digital_gain = hw_dgain
+                            if hw_exp is not None:
+                                self.exposure = hw_exp
+                            if hw_again is not None:
+                                self.analogue_gain = hw_again
+                            if hw_dgain is not None:
+                                self.digital_gain = hw_dgain
 
+                    with self._cond:
+                        self.frame_count += 1
+                        self.fps = inst_fps if self.fps == 0.0 else (0.85 * self.fps + 0.15 * inst_fps)
+                        if not pipelined:
+                            if jpg_bytes is not None:
+                                self.latest_jpeg = jpg_bytes
+                                self.latest_seq += 1
+                            self.latest_raw = raw
+                            if hw_bgr_full is not None:
+                                self.latest_hw_bgr = hw_bgr_full
+                            self.latest_stats = stats
+                            if self._msc is not None:
+                                self.preview_res = (int(self._msc.out_width), int(self._msc.out_height))
+                            self.proc_ms = proc_ms if self.proc_ms == 0.0 else (0.85 * self.proc_ms + 0.15 * proc_ms)
+                            if vpac_ms > 0.0:
+                                self.hw_vpac_ms = vpac_ms if self.hw_vpac_ms == 0.0 else (0.85 * self.hw_vpac_ms + 0.15 * vpac_ms)
+                            if msc_ms > 0.0:
+                                self.hw_msc_ms = msc_ms if self.hw_msc_ms == 0.0 else (0.85 * self.hw_msc_ms + 0.15 * msc_ms)
+                            self._cond.notify_all()
+            except Exception as exc:
+                sys.stderr.write(f"[{self.info.cam_id}] Camera worker error (retrying in {backoff_s:.1f}s): {exc}\n")
                 with self._cond:
-                    self.frame_count += 1
-                    self.fps = inst_fps if self.fps == 0.0 else (0.85 * self.fps + 0.15 * inst_fps)
-                    if not pipelined:
-                        if jpg_bytes is not None:
-                            self.latest_jpeg = jpg_bytes
-                            self.latest_seq += 1
-                        self.latest_raw = raw
-                        if hw_bgr_full is not None:
-                            self.latest_hw_bgr = hw_bgr_full
-                        self.latest_stats = stats
-                        if self._msc is not None:
-                            self.preview_res = (int(self._msc.out_width), int(self._msc.out_height))
-                        self.proc_ms = proc_ms if self.proc_ms == 0.0 else (0.85 * self.proc_ms + 0.15 * proc_ms)
-                        if vpac_ms > 0.0:
-                            self.hw_vpac_ms = vpac_ms if self.hw_vpac_ms == 0.0 else (0.85 * self.hw_vpac_ms + 0.15 * vpac_ms)
-                        if msc_ms > 0.0:
-                            self.hw_msc_ms = msc_ms if self.hw_msc_ms == 0.0 else (0.85 * self.hw_msc_ms + 0.15 * msc_ms)
-                        self._cond.notify_all()
-        except Exception as exc:
-            with self._cond:
-                self.status = "error"
-                self.error = str(exc)
-                self._cond.notify_all()
-        finally:
-            self._close_stream_pipeline()
-            if self._subdev is not None:
-                self._subdev.close()
-                self._subdev = None
+                    self.status = "error"
+                    self.error = str(exc)
+                    self.recording = False
+                    self._cond.notify_all()
+            finally:
+                self._close_stream_pipeline()
+                if self._subdev is not None:
+                    self._subdev.close()
+                    self._subdev = None
+            if not self._stop_event.is_set():
+                self._stop_event.wait(timeout=backoff_s)
+                backoff_s = min(5.0, backoff_s * 1.5)
 
     def wait_for_frame(self, last_seq: int, timeout_s: float = 2.0) -> tuple[int, Optional[bytes]]:
         with self._cond:
@@ -1245,12 +1334,38 @@ class CameraWorker:
             self._persist_unlocked()
             return {"ok": True, "camera": self.get_status_unlocked()}
 
-    def set_recording(self, action: str, bitrate: int = 12_000_000) -> dict[str, Any]:
+    def set_recording(self, action: str, bitrate: int = 12_000_000) -> tuple[dict[str, Any], int]:
         with self._lock:
-            if action == "start" and not self.vxe_available:
-                return {"ok": False, "error": "TI VXE384 H.264 encoder not available"}
-            self._rec_want = {"action": action, "bitrate": bitrate}
-            return {"ok": True, "camera": self.get_status_unlocked()}
+            if action == "start":
+                if not self.vxe_available:
+                    return {"ok": False, "error": "TI VXE384 H.264 encoder not available"}, int(HTTPStatus.CONFLICT)
+                if self.paused or self.status != "streaming":
+                    return {"ok": False, "error": "Camera must be actively streaming to record"}, int(HTTPStatus.CONFLICT)
+                if not (
+                    self.hw_isp_enabled
+                    and self.hw_isp_available
+                    and self.msc_active
+                    and self._enc_thread is not None
+                    and self._enc_thread.is_alive()
+                ):
+                    return {
+                        "ok": False,
+                        "error": "Hardware VPAC0 VISS+MSC pipeline must be active to record H.264",
+                    }, int(HTTPStatus.CONFLICT)
+                if _dir_free_bytes(REC_DIR) < MIN_FREE_BYTES:
+                    return {"ok": False, "error": "Insufficient free space for recording"}, int(HTTPStatus.CONFLICT)
+                self._rec_want = {"action": "start", "bitrate": bitrate}
+                return {"ok": True, "camera": self.get_status_unlocked()}, int(HTTPStatus.OK)
+            self._rec_want = {"action": "stop", "bitrate": bitrate}
+            enc_alive = self._enc_thread is not None and self._enc_thread.is_alive()
+        if enc_alive:
+            try:
+                self._enc_queue.put_nowait(("ctrl", None))
+            except queue.Full:
+                pass
+        else:
+            self._stop_recording_unlocked()
+        return {"ok": True, "camera": self.get_status()}, int(HTTPStatus.OK)
 
     def update_controls(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -1349,7 +1464,10 @@ class CameraWorker:
                     self.ae_target = max(0.08, min(0.55, float(payload["ae_target"])))
                 if self.is_imx477 and "sensor_mode" in payload:
                     want_mode = str(payload["sensor_mode"])
-                    if want_mode in IMX477_MODES and want_mode != self.sensor_mode:
+                    if (
+                        want_mode in getattr(self, "_supported_mode_ids", IMX477_MODES)
+                        and want_mode != self.sensor_mode
+                    ):
                         self._pending_mode = want_mode
                 if self.is_imx477 and "test_pattern" in payload:
                     tp = max(0, min(4, int(payload["test_pattern"])))
@@ -1597,7 +1715,8 @@ class DualCamHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         seq = 0
-        worker._viewers += 1
+        with worker._lock:
+            worker._viewers += 1
         try:
             while True:
                 seq, jpg = worker.wait_for_frame(seq, timeout_s=2.0)
@@ -1615,7 +1734,8 @@ class DualCamHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
         finally:
-            worker._viewers = max(0, worker._viewers - 1)
+            with worker._lock:
+                worker._viewers = max(0, worker._viewers - 1)
 
     def _serve_snapshot(self, cam_id: str, query: dict[str, list[str]]) -> None:
         server: DualCamHttpServer = self.server  # type: ignore[assignment]
@@ -1668,17 +1788,55 @@ class DualCamHandler(BaseHTTPRequestHandler):
             if worker is None or not worker._rec_path.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "No recording available")
                 return
-            data = worker._rec_path.read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "video/h264")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            self.send_header("Content-Disposition", f'attachment; filename="bbai64-{cam_id}-{ts}.h264"')
-            self.end_headers()
-            self.wfile.write(data)
+            with worker._lock:
+                if worker.recording:
+                    self.send_error(HTTPStatus.CONFLICT, "Recording still in progress")
+                    return
+            try:
+                file_size = worker._rec_path.stat().st_size
+                f = open(worker._rec_path, "rb")
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND, "No recording available")
+                return
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "video/h264")
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Cache-Control", "no-store")
+                ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+                self.send_header("Content-Disposition", f'attachment; filename="bbai64-{cam_id}-{ts}.h264"')
+                self.end_headers()
+                while True:
+                    chunk = f.read(262144)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            finally:
+                f.close()
             return
         self._serve_static(path)
+
+    def _read_json_body(self) -> Optional[dict[str, Any]]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json({"error": "Invalid Content-Length"}, HTTPStatus.BAD_REQUEST)
+            return None
+        if length < 0 or length > 65536:
+            self._send_json({"error": "Request body too large"}, HTTPStatus.BAD_REQUEST)
+            return None
+        raw_body = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json({"error": f"Invalid JSON: {exc}"}, HTTPStatus.BAD_REQUEST)
+            return None
+        if not isinstance(data, dict):
+            self._send_json({"error": "JSON object expected"}, HTTPStatus.BAD_REQUEST)
+            return None
+        return data
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
@@ -1691,12 +1849,8 @@ class DualCamHandler(BaseHTTPRequestHandler):
             if worker is None:
                 self._send_json({"error": f"Unknown camera {cam_id}"}, HTTPStatus.NOT_FOUND)
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                payload = json.loads(raw_body.decode("utf-8"))
-            except json.JSONDecodeError as exc:
-                self._send_json({"error": f"Invalid JSON: {exc}"}, HTTPStatus.BAD_REQUEST)
+            payload = self._read_json_body()
+            if payload is None:
                 return
             updated = worker.update_controls(payload)
             self._send_json(updated)
@@ -1728,17 +1882,16 @@ class DualCamHandler(BaseHTTPRequestHandler):
             if worker is None:
                 self._send_json({"error": f"Unknown camera {cam_id}"}, HTTPStatus.NOT_FOUND)
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            payload = self._read_json_body()
+            if payload is None:
+                return
             try:
-                payload = json.loads(raw_body.decode("utf-8"))
-            except json.JSONDecodeError:
-                payload = {}
-            res = worker.set_recording(
-                str(payload.get("action", "stop")),
-                int(payload.get("bitrate", 12_000_000)),
-            )
-            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                br = int(payload.get("bitrate", 12_000_000))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Invalid bitrate"}, HTTPStatus.BAD_REQUEST)
+                return
+            res, code = worker.set_recording(str(payload.get("action", "stop")), br)
+            self._send_json(res, code)
             return
 
         self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)

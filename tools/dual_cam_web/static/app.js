@@ -131,9 +131,10 @@
   bindSlider("csi0", "rgain-csi0", "val-rgain-csi0", "r_gain", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi0", "bgain-csi0", "val-bgain-csi0", "b_gain", (v) => v.toFixed(2), parseFloat);
 
-  // Track current CSI1 sensor driver & timing so sliders & FPS readouts adapt cleanly
+  // Track current CSI1 sensor driver, bit depth & timing so sliders/presets adapt cleanly
   let csi1Driver = "vd56g3";
   let csi1Timing = { pixelRate: 160800000, lineLength: 1236, height: 1360 };
+  const camBitDepth = { csi0: 10, csi1: 10 };
 
   function formatImx477Gain(reg) {
     const clamped = Math.max(0, Math.min(978, reg));
@@ -262,9 +263,9 @@
       const key = btn.dataset.vpacPreset;
       const preset = VPAC_PRESETS[key];
       if (!preset) return;
-      // Both IMX219, IMX477, and VD66GY run in 10-bit with black_level=64;
+      // Use 256 pedestal for 12-bit Bayer modes (e.g. IMX477 RG12), 64 for 10-bit modes;
       // VD66GY has on-sensor Duster DPC (15/30), IMX477 has on-sensor DPC (30/50).
-      const black_level = 64;
+      const black_level = camBitDepth[camId] === 12 ? 256 : 64;
       let dpc_strength = preset.dpc_strength;
       if (camId === "csi1") {
         if (csi1Driver === "vd56g3") {
@@ -350,6 +351,7 @@
     document.getElementById(`fps-${camId}`).textContent = cam.fps.toFixed(1);
     document.getElementById(`res-${camId}`).textContent = `${cam.width}×${cam.height}`;
     document.getElementById(`fmt-${camId}`).textContent = `${cam.pixel_format} ${cam.bit_depth}-bit`;
+    camBitDepth[camId] = cam.bit_depth || 10;
 
     if (cam.status === "error") {
       chip.textContent = `Error: ${cam.error || "stream failed"}`;
