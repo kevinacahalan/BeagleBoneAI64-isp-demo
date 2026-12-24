@@ -23,7 +23,9 @@ INSANE_SKIP:${PN} += "arch buildpaths already-stripped"
 do_configure[noexec] = "1"
 
 do_compile () {
-    oe_runmake -C ${S}/firmware/vpac_viss_r5f CROSS_COMPILE="arm-none-eabi-" clean all
+    # Two calls: in one parallel make, clean can delete an object that all already counted as built.
+    oe_runmake -C ${S}/firmware/vpac_viss_r5f CROSS_COMPILE="arm-none-eabi-" clean
+    oe_runmake -C ${S}/firmware/vpac_viss_r5f CROSS_COMPILE="arm-none-eabi-" all
     test -f ${S}/firmware/vpac_viss_r5f/j7-main-r5f0_0-fw
 }
 

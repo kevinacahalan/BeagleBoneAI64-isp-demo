@@ -1,0 +1,22 @@
+From: Kevin Cahalan <kevinacahalan@gmail.com>
+Subject: [PATCH] media: videobuf2: let the config turn on VIDEOBUF2_DMA_SG
+
+VIDEOBUF2_DMA_SG has no prompt, so only an in-tree driver can turn it on and
+CONFIG_VIDEOBUF2_DMA_SG=m in a config file is silently dropped. The
+out-of-tree vxe-enc module needs it, and nothing else in this kernel's config
+selects it.
+
+Upstream-Status: Inappropriate [only needed by an out-of-tree module]
+Signed-off-by: Kevin Cahalan <kevinacahalan@gmail.com>
+---
+--- a/drivers/media/common/videobuf2/Kconfig
++++ b/drivers/media/common/videobuf2/Kconfig
+@@ -23,7 +23,7 @@
+ 	select DMA_SHARED_BUFFER
+ 
+ config VIDEOBUF2_DMA_SG
+-	tristate
++	tristate "Videobuf2 DMA scatter-gather memory support"
+ 	select VIDEOBUF2_CORE
+ 	select VIDEOBUF2_MEMOPS
+ 

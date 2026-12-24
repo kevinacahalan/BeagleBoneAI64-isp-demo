@@ -1,7 +1,7 @@
 SUMMARY = "TI J721E Imagination VXE384MP2 H.264 hardware video encoder driver (Linux 7.3 port)"
 DESCRIPTION = "Out-of-tree V4L2 M2M hardware H.264 encoder module (vxe-enc.ko) for TI J721E (BeagleBone AI-64) ported to Linux 7.3 with 2-deep pipeline completion fix, 2048x2048 hardware cap + NULL-deref safety fix, and dynamic /dev/videoN minor registration."
 LICENSE = "GPL-2.0-only"
-LIC_FILES_CHKSUM = "file://GPL-COPYING;md5=12f884d2ae1ff87c09e5b7ccc2c4ca7e"
+LIC_FILES_CHKSUM = "file://GPL-COPYING;md5=b234ee4d69f5fce4486a80fdaf4a4263"
 
 inherit module
 
