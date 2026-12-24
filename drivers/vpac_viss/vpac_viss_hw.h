@@ -12,6 +12,7 @@
 
 #ifdef __KERNEL__
 #include <linux/types.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/string.h>
 typedef u8  viss_u8;
@@ -28,6 +29,13 @@ static inline viss_u32 viss_rd32(viss_iomem_t base, viss_u32 off)
 static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 {
 	writel(val, base + off);
+}
+static inline void viss_udelay(viss_u32 us)
+{
+	if (us >= 10U)
+		usleep_range(us, us * 2U);
+	else
+		udelay(us);
 }
 #else
 #include <stdint.h>
@@ -49,6 +57,7 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 {
 	*(volatile uint32_t *)(base + off) = val;
 }
+void viss_udelay(viss_u32 us); /* provided by the firmware */
 #endif
 
 /* Physical addresses on J721E / TDA4VM */
@@ -117,35 +126,42 @@ static inline void viss_wr32(viss_iomem_t base, viss_u32 off, viss_u32 val)
 #define HTS_DMA304_SCH       0x2344U
 #define HTS_DMA304_C0        0x2354U
 
+/* DRU channel progress, offset from VPAC0_DRU1_PHYS: lines (31:16) and wraps (47:32) left */
+#define DRU_CHRT_STATUS_CNT(ch) (0x60018U + (viss_u32)(ch) * 0x100U)
+
 /* SL2 circular line-buffer layout (within 512 KB VPAC0_SL2: 0x00000..0x80000)
- * 48 input lines (156 KB @ 1640px 10-bit) with HTS THRESHOLD=32 / DEPTH=40
- * gives both >=32-line preload headroom (exceeding the full RAWFE + NSF4V +
- * GLBCE + CFA + EE vertical pipeline latency so LSE_IN0 never underruns DMA0)
- * and an 8-line overrun guard band (DEPTH < CBUF_IN_LINES).
- * Similarly, 16-line output rings with DEPTH=8 keep an 8-line guard band for
- * DMA242/DMA243 drain. VPAC_SL2_H3A_OFF remains at 0x30000 for kernel ABI compat.
+ * VISS0 (PIPE0) and MSC0 (PIPE1) use strictly non-overlapping SL2 partitions so
+ * both hardware blocks execute concurrently in silicon without DDR/lock stalls:
+ *   0x00000..0x58000 (352 KB): VISS0 IN  (44 lines @ 4056 px 10/12b = 8128 B/ln)
+ *   0x58000..0x62000 ( 40 KB): VISS0 OUT0 (10 lines @ 4096 B/ln Y8; 5 @ YUYV)
+ *   0x62000..0x6C000 ( 40 KB): VISS0 OUT1 (10 lines @ 4096 B/ln UV8)
+ *   0x6C000..0x78000 ( 48 KB): MSC0 IN   (12 lines @ 4096 B/ln, DEPTH=6 -> 6-line guard > 5-tap)
+ *   0x78000..0x7E000 ( 24 KB): MSC0 OUT  ( 6 lines @ 4096 B/ln, DEPTH=4 -> 2..20-line guard)
+ *   0x7E000..0x80000 (  8 KB): H3A 8x6 linear AE/AWB stats buffer
  */
-#define VPAC_CBUF_IN_LINES   48U
-#define VPAC_CBUF_IN_DEPTH   40U
-#define VPAC_CBUF_IN_THRESH  32U
-#define VPAC_CBUF_OUT_LINES  16U
-#define VPAC_CBUF_OUT_DEPTH  8U
-#define VPAC_CBUF_UV_LINES   16U
-#define VPAC_CBUF_UV_DEPTH   8U
+#define VPAC_CBUF_IN_LINES   44U
+#define VPAC_CBUF_IN_DEPTH   38U
+#define VPAC_CBUF_IN_THRESH  30U
+#define VPAC_CBUF_OUT_LINES  10U
+#define VPAC_CBUF_OUT_DEPTH  6U
+#define VPAC_CBUF_UV_LINES   10U
+#define VPAC_CBUF_UV_DEPTH   6U
 #define VPAC_SL2_IN_OFF      0x00000U
-#define VPAC_SL2_IN_SIZE     0x30000U /* 192 KB VISS0 input ring (0x00000..0x30000) */
-#define VPAC_SL2_H3A_OFF     0x30000U
-#define VPAC_SL2_H3A_SIZE    0x02000U /* 8 KB linear H3A AE/AWB stats ring in SL2 */
-#define VPAC_MSC_IN_LINES    16U
-#define VPAC_MSC_OUT_LINES   8U
-#define VPAC_MSC_IN_DEPTH    8U   /* Strictly < VPAC_MSC_IN_LINES: 8-line guard > 5-tap vertical kernel */
-#define VPAC_MSC_OUT_DEPTH   4U   /* Strictly < VPAC_MSC_OUT_LINES: 4-line guard for DMA304 drain */
-#define VPAC_SL2_MSC_IN_OFF  0x40000U
-#define VPAC_SL2_MSC_OUT_OFF 0x50000U
-#define VPAC_SL2_OUT0_OFF    0x60000U /* 64 KB VISS0 YUYV/Y8 output ring */
-#define VPAC_SL2_OUT0_SIZE   0x10000U
-#define VPAC_SL2_OUT1_OFF    0x70000U /* 64 KB VISS0 NV16 UV8 output ring */
-#define VPAC_SL2_OUT1_SIZE   0x10000U
+#define VPAC_SL2_IN_SIZE     0x58000U /* 352 KB VISS0 input ring (0x00000..0x58000) */
+#define VPAC_SL2_OUT0_OFF    0x58000U /*  40 KB VISS0 YUYV/Y8 output ring (0x58000..0x62000) */
+#define VPAC_SL2_OUT0_SIZE   0x0A000U
+#define VPAC_SL2_OUT1_OFF    0x62000U /*  40 KB VISS0 NV16/NV12 UV8 ring (0x62000..0x6C000) */
+#define VPAC_SL2_OUT1_SIZE   0x0A000U
+#define VPAC_SL2_MSC_IN_OFF  0x6C000U /*  48 KB MSC0 input ring (0x6C000..0x78000) */
+#define VPAC_SL2_MSC_IN_SIZE 0x0C000U
+#define VPAC_SL2_MSC_OUT_OFF 0x78000U /*  24 KB MSC0 output ring (0x78000..0x7E000) */
+#define VPAC_SL2_MSC_OUT_SIZE 0x06000U
+#define VPAC_SL2_H3A_OFF     0x7E000U /*   8 KB linear H3A AE/AWB stats ring (0x7E000..0x80000) */
+#define VPAC_SL2_H3A_SIZE    0x02000U
+#define VPAC_MSC_IN_LINES    12U
+#define VPAC_MSC_OUT_LINES   6U
+#define VPAC_MSC_IN_DEPTH    6U   /* Strictly < VPAC_MSC_IN_LINES: 6-line guard > 5-tap vertical kernel */
+#define VPAC_MSC_OUT_DEPTH   4U   /* Strictly < VPAC_MSC_OUT_LINES: 2-line guard for DMA304 drain */
 
 /* Supported Bayer patterns */
 #define VPAC_BAYER_RGGB      0U
@@ -198,7 +214,7 @@ struct vpac_h3a_stats {
 
 /* Custom 2D Flat-Field LSC table (64x64 grid, up to 32x24 = 768 entries) */
 #define VPAC_LSC_MAGIC           0x4C534331U /* "LSC1" */
-#define VPAC_LSC_MAX_ENTRIES     768U
+#define VPAC_LSC_MAX_ENTRIES     3584U /* 64x64 grid up to 4096x3072 (65x49=3185 <= 3584) */
 
 struct vpac_lsc_table {
 	viss_u32 magic;    /* VPAC_LSC_MAGIC when valid; 0 to revert to radial */
@@ -282,7 +298,7 @@ struct vpac_viss_params {
 	viss_u32 lsc_custom_gen; /* 0 = parametric radial, >0 = custom flat-field LSC gen */
 };
 
-/* Cached hardware state so per-frame updates only touch changed LUTs/blocks */
+/* Cached hardware state so per-frame updates & dual-camera switches only touch changed blocks */
 struct vpac_viss_hw_cache {
 	viss_u8  valid;
 	viss_u8  in_bayer;
@@ -291,9 +307,15 @@ struct vpac_viss_hw_cache {
 	viss_u16 width;
 	viss_u16 height;
 	viss_u8  dpc_strength;
+	viss_u8  dpc_bits;
 	viss_u8  lsc_strength;
+	viss_u8  lsc_bayer;
+	viss_u16 lsc_width;
+	viss_u16 lsc_height;
 	viss_u8  nsf4_strength;
 	viss_u8  glbce_strength;
+	viss_u16 glbce_width;
+	viss_u16 glbce_height;
 	viss_u8  ee_strength;
 	viss_u8  gamma_enable;
 	viss_u16 gamma_centi;
@@ -394,5 +416,17 @@ static inline int vpac_viss_hw_is_idle(viss_iomem_t hts)
 {
 	return (viss_rd32(hts, HTS_PIPE0_CTL) == 0U);
 }
+
+#define VPAC_ENGINE_VISS 0U
+#define VPAC_ENGINE_MSC  1U
+
+/*
+ * Recover one engine after a frame timed out. Returns 0 when it is ready for
+ * the next frame, or -1 when it is stuck and must not be started again.
+ * desc[i] and utc_ch[i] describe the num_ch channels the frame used.
+ */
+int vpac_hw_recover(viss_u32 engine, viss_iomem_t core, viss_iomem_t hts,
+		    viss_iomem_t dru, const struct vpac_trpd *desc,
+		    const viss_u16 *utc_ch, viss_u32 num_ch);
 
 #endif /* VPAC_VISS_HW_H */

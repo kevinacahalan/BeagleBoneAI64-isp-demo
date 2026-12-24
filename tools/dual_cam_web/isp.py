@@ -63,7 +63,7 @@ def compute_h3a_stats(
     cols = int(h3a.get("cols", 8))
     rows = int(h3a.get("rows", 6))
     blk_per_win = max(1, int(h3a.get("blk_per_win", 1)))
-    eff_bl = float(black_level * 4 if in_bits <= 8 else black_level)
+    eff_bl = float(black_level * 4 if in_bits <= 8 else (black_level / 4.0 if in_bits >= 12 else black_level))
     denom = max(1023.0 - eff_bl, 1.0)
     center_mode = (metering == "center")
 
@@ -143,11 +143,11 @@ class FrameStats:
 
 
 class BayerIsp:
-    """Fast lookup-table Bayer ISP supporting 10-bit RGGB (IMX219) and 8-bit GRBG (VD66GY)."""
+    """Fast lookup-table Bayer ISP supporting 8/10/12-bit RGGB and GRBG."""
 
     def __init__(self, bayer: str, bits: int, black_level: int = 0):
         assert bayer in ("RGGB", "GRBG"), f"Unsupported bayer pattern: {bayer}"
-        assert bits in (8, 10), f"Unsupported bit depth: {bits}"
+        assert bits in (8, 10, 12), f"Unsupported bit depth: {bits}"
         self.bayer = bayer
         self.bits = bits
         self.black_level = black_level
@@ -200,7 +200,7 @@ class BayerIsp:
     def process_preview(self, raw_bytes: bytes, width: int, height: int, settings: IspSettings) -> Tuple[np.ndarray, FrameStats]:
         """Fast preview demosaic + AWB + sRGB gamma returning BGR uint8 + stats."""
         denom = float(self.max_val - self.black_level)
-        if self.bits == 10:
+        if self.bits > 8:
             raw = np.frombuffer(raw_bytes, dtype=np.uint16, count=width * height).reshape((height, width))
             # Exact 2x2 Bayer bin -> half-res RGB with full 10-bit linear precision before LUT
             if self.bayer == "RGGB":
@@ -247,9 +247,9 @@ class BayerIsp:
             lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
 
             bgr = np.empty((height // 2, width // 2, 3), dtype=np.uint8)
-            bgr[:, :, 0] = lut_b[np.minimum(b, 1023)]
-            bgr[:, :, 1] = lut_g[np.minimum(g, 1023)]
-            bgr[:, :, 2] = lut_r[np.minimum(r, 1023)]
+            bgr[:, :, 0] = lut_b[np.minimum(b, self.max_val)]
+            bgr[:, :, 1] = lut_g[np.minimum(g, self.max_val)]
+            bgr[:, :, 2] = lut_r[np.minimum(r, self.max_val)]
         else:
             raw = np.frombuffer(raw_bytes, dtype=np.uint8, count=width * height).reshape((height, width))
             if self.bayer == "GRBG":
@@ -327,11 +327,11 @@ class BayerIsp:
         b_gain = self.awb_b if settings.awb else settings.b_gain
         lut_b, lut_g, lut_r = self._build_luts(r_gain, b_gain, settings.gamma)
 
-        if self.bits == 10:
+        if self.bits > 8:
             raw = np.frombuffer(raw_bytes, dtype=np.uint16, count=width * height).reshape((height, width))
             cv_code = cv2.COLOR_BAYER_BG2BGR if self.bayer == "RGGB" else cv2.COLOR_BAYER_GB2BGR
             bgr16 = cv2.cvtColor(raw, cv_code)
-            bgr16 = np.minimum(bgr16, 1023)
+            bgr16 = np.minimum(bgr16, self.max_val)
             bgr = np.empty((height, width, 3), dtype=np.uint8)
             bgr[:, :, 0] = lut_b[bgr16[:, :, 0]]
             bgr[:, :, 1] = lut_g[bgr16[:, :, 1]]
@@ -440,4 +440,154 @@ class Imx219SoftwareAE:
             self.last_again = again
             self.last_dgain = dgain
             self.cooldown = 3  # wait 3 frames for sensor register shadow latch
+        return changed, exp, vblank, again, dgain
+
+
+class Imx477SoftwareAE:
+    """Mode-aware damped software auto-exposure controller for 4-lane Sony IMX477.
+
+    Dynamically adapts to both full 12.3 MP (4056x3040) and 2x2 binned (2028x1520)
+    modes and any configured CSI-2 link frequency / line_length:
+      1) Holds minimum vblank (maximum theoretical FPS, e.g. 59.4 fps @ 12.3 MP or
+         114+ fps @ 2028x1520 at 1050 MHz link) while ramping exposure up to max_fast
+      2) Smoothly extends exposure/vblank down to the FPS floor (24 fps @ 12.3 MP,
+         30 fps @ 2028x1520) at analog gain = 1x
+      3) Ramps analog gain up to 22.26x (reg=978) while holding the FPS floor
+      4) Ramps digital gain up to 4.0x (reg=1024) in very dark scenes
+    """
+
+    PIXEL_RATE = 840_000_000
+    VBLANK_MIN = 64
+    EXPOSURE_OFFSET = 22
+
+    def __init__(
+        self,
+        target_luma: float = 0.24,
+        height: int = 3040,
+        line_length: int = 4460,
+        min_fps: float = 24.0,
+        fast_fps: bool = False,
+    ):
+        self.target_luma = target_luma
+        self.height = height
+        self.line_length = line_length
+        self.min_fps = min_fps
+        self.fast_fps = fast_fps
+        self.vblank_fast = self.VBLANK_MIN
+        self.exp_fast = 3066
+        self.vblank_floor = 2626
+        self.exp_floor = 5644
+        self.ev: float = 2000.0
+        self.cooldown: int = 0
+        self.last_exposure: int = 1600
+        self.last_vblank: int = self.VBLANK_MIN
+        self.last_again: int = 0
+        self.last_dgain: int = 256
+        self.configure_mode(height, line_length, min_fps)
+
+    def configure_mode(self, height: int, line_length: int, min_fps: Optional[float] = None) -> None:
+        self.height = max(16, int(height))
+        self.line_length = max(1000, int(line_length))
+        if min_fps is not None:
+            self.min_fps = max(5.0, float(min_fps))
+
+        self.vblank_fast = self.VBLANK_MIN
+        self.exp_fast = max(4, self.height + self.vblank_fast - self.EXPOSURE_OFFSET)
+
+        floor_frame_lines = int(round(self.PIXEL_RATE / (self.line_length * self.min_fps)))
+        self.vblank_floor = max(self.vblank_fast, floor_frame_lines - self.height)
+        self.exp_floor = max(self.exp_fast, self.height + self.vblank_floor - self.EXPOSURE_OFFSET)
+        self.cooldown = 0
+
+    @staticmethod
+    def gain_to_reg(gain_x: float) -> int:
+        # IMX477 analog gain: gain = 1024 / (1024 - reg), reg in [0, 978]
+        gain_x = max(1.0, min(gain_x, 22.26))
+        return int(round(1024.0 - 1024.0 / gain_x))
+
+    @staticmethod
+    def reg_to_gain(reg: int) -> float:
+        reg = max(0, min(reg, 978))
+        return 1024.0 / (1024.0 - reg)
+
+    def sync_from_manual(self, exposure: int, vblank: int, again: int, dgain: int = 256) -> None:
+        self.last_exposure = exposure
+        self.last_vblank = vblank
+        self.last_again = again
+        self.last_dgain = dgain
+        self.ev = max(10.0, exposure * self.reg_to_gain(again) * (dgain / 256.0))
+
+    def step(self, mean_luma: float, p99_luma: float) -> Tuple[bool, int, int, int, int]:
+        """Return (should_update, exposure, vblank, analogue_gain_reg, digital_gain_reg)."""
+        if self.cooldown > 0:
+            self.cooldown -= 1
+            return False, self.last_exposure, self.last_vblank, self.last_again, self.last_dgain
+
+        eff_luma = max(mean_luma, 0.003)
+        ratio = self.target_luma / eff_luma
+        if p99_luma > 0.95 and ratio > 1.0:
+            ratio = min(ratio, 0.90)
+
+        if 0.92 <= ratio <= 1.08:
+            return False, self.last_exposure, self.last_vblank, self.last_again, self.last_dgain
+
+        max_ev = float(self.exp_floor) * 22.26 * 4.0
+        step_factor = float(np.clip(ratio ** 0.55, 0.55, 1.85))
+        self.ev = float(np.clip(self.ev * step_factor, 10.0, max_ev))
+
+        dgain = 256
+        if self.fast_fps:
+            # High-FPS priority: hold minimum vblank (full 60..351 fps sensor rate)
+            # and ramp analog gain 1x..22.26x FIRST before ever slowing frame rate.
+            if self.ev <= float(self.exp_fast):
+                exp = max(4, int(round(self.ev)))
+                vblank = self.vblank_fast
+                again = 0
+            elif self.ev <= float(self.exp_fast) * 22.26:
+                exp = self.exp_fast
+                vblank = self.vblank_fast
+                again = self.gain_to_reg(self.ev / float(self.exp_fast))
+            elif self.ev <= float(self.exp_floor) * 22.26:
+                exp = min(self.exp_floor, int(round(self.ev / 22.26)))
+                vblank = max(self.vblank_fast, exp - self.height + self.EXPOSURE_OFFSET)
+                again = 978
+            else:
+                exp = self.exp_floor
+                vblank = self.vblank_floor
+                again = 978
+                dgain = int(
+                    np.clip(round(256.0 * (self.ev / (float(self.exp_floor) * 22.26))), 256, 1024)
+                )
+        elif self.ev <= float(self.exp_fast):
+            exp = max(4, int(round(self.ev)))
+            vblank = self.vblank_fast
+            again = 0
+        elif self.ev <= float(self.exp_floor):
+            exp = min(self.exp_floor, int(round(self.ev)))
+            vblank = max(self.vblank_fast, exp - self.height + self.EXPOSURE_OFFSET)
+            again = 0
+        elif self.ev <= float(self.exp_floor) * 22.26:
+            exp = self.exp_floor
+            vblank = self.vblank_floor
+            again = self.gain_to_reg(self.ev / float(self.exp_floor))
+        else:
+            exp = self.exp_floor
+            vblank = self.vblank_floor
+            again = 978
+            dgain = int(
+                np.clip(round(256.0 * (self.ev / (float(self.exp_floor) * 22.26))), 256, 1024)
+            )
+
+        changed = (
+            abs(exp - self.last_exposure) >= 2
+            or abs(vblank - self.last_vblank) >= 16
+            or abs(again - self.last_again) >= 4
+            or abs(dgain - self.last_dgain) >= 8
+        )
+        if changed:
+            self.last_exposure = exp
+            self.last_vblank = vblank
+            self.last_again = again
+            self.last_dgain = dgain
+            self.cooldown = 3
         return changed, exp, vblank, again, dgain

@@ -123,6 +123,7 @@
   bindCheckbox("csi0", "awb-csi0", "awb");
   bindCheckbox("csi0", "fliph-csi0", "flip_h");
   bindCheckbox("csi0", "flipv-csi0", "flip_v");
+  bindCheckbox("csi0", "pause-csi0", "paused");
   bindSlider("csi0", "aetarget-csi0", "val-aetarget-csi0", "ae_target", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi0", "exp-csi0", "val-exp-csi0", "exposure", (v) => `${v}`, parseInt);
   bindSlider("csi0", "gain-csi0", "val-gain-csi0", "analogue_gain", (v) => `${v}`, parseInt);
@@ -130,13 +131,61 @@
   bindSlider("csi0", "rgain-csi0", "val-rgain-csi0", "r_gain", (v) => v.toFixed(2), parseFloat);
   bindSlider("csi0", "bgain-csi0", "val-bgain-csi0", "b_gain", (v) => v.toFixed(2), parseFloat);
 
-  // Bind CSI1 (VD66GY)
+  // Track current CSI1 sensor driver, bit depth & timing so sliders/presets adapt cleanly
+  let csi1Driver = "vd56g3";
+  let csi1Timing = { pixelRate: 160800000, lineLength: 1236, height: 1360 };
+  const camBitDepth = { csi0: 10, csi1: 10 };
+
+  function formatImx477Gain(reg) {
+    const clamped = Math.max(0, Math.min(978, reg));
+    const gx = 1024 / (1024 - clamped);
+    return `${reg} (${gx.toFixed(2)}×)`;
+  }
+
+  // Bind CSI1 (IMX477 or VD66GY)
   bindVpacDrawer("csi1");
   bindCheckbox("csi1", "ae-csi1", "ae");
+  bindCheckbox("csi1", "fastfps-csi1", "fast_fps");
   bindCheckbox("csi1", "aelock-csi1", "ae_lock");
   bindCheckbox("csi1", "awb-csi1", "awb");
   bindCheckbox("csi1", "fliph-csi1", "flip_h");
   bindCheckbox("csi1", "flipv-csi1", "flip_v");
+  bindCheckbox("csi1", "pause-csi1", "paused");
+
+  // Hardware VXE384 H.264 record/stop + download buttons
+  const recState = { csi0: false, csi1: false };
+  document.querySelectorAll("[data-rec]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const camId = btn.dataset.rec;
+      const stopping = !!recState[camId];
+      try {
+        const res = await fetch(`/api/record/${camId}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: stopping ? "stop" : "start" }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          if (stopping) {
+            showToast(`${camId.toUpperCase()}: H.264 recording stopped — downloading…`);
+            setTimeout(() => {
+              const a = document.createElement("a");
+              a.href = `/recording/${camId}?t=${Date.now()}`;
+              a.download = "";
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            }, 350);
+          } else {
+            showToast(`${camId.toUpperCase()}: Hardware H.264 recording started`);
+          }
+        } else {
+          showToast(`${camId.toUpperCase()}: Record failed (${data.error || "error"})`);
+        }
+      } catch (_) {}
+    });
+  });
+  bindSlider("csi1", "aetarget-csi1", "val-aetarget-csi1", "ae_target", (v) => v.toFixed(2), parseFloat);
   bindSlider(
     "csi1",
     "evbias-csi1",
@@ -149,7 +198,14 @@
     parseInt
   );
   bindSlider("csi1", "exp-csi1", "val-exp-csi1", "exposure", (v) => `${v}`, parseInt);
-  bindSlider("csi1", "gain-csi1", "val-gain-csi1", "analogue_gain", (v) => `${v}`, parseInt);
+  bindSlider(
+    "csi1",
+    "gain-csi1",
+    "val-gain-csi1",
+    "analogue_gain",
+    (v) => (csi1Driver === "imx477" ? formatImx477Gain(v) : `${v}`),
+    parseInt
+  );
   bindSlider("csi1", "dgain-csi1", "val-dgain-csi1", "digital_gain", (v) => `${(v / 256).toFixed(2)}×`, parseInt);
   bindSlider(
     "csi1",
@@ -157,11 +213,21 @@
     "val-vblank-csi1",
     "vblank",
     (v) => {
-      const nomFps = 160800000 / (1236 * (1360 + v));
-      return `${v} (~${nomFps.toFixed(0)} fps)`;
+      const nomFps = csi1Timing.pixelRate / (csi1Timing.lineLength * (csi1Timing.height + v));
+      return `${v} (~${nomFps.toFixed(1)} fps)`;
     },
     parseInt
   );
+  const modeEl = document.getElementById("mode-csi1");
+  if (modeEl) {
+    modeEl.addEventListener("focus", () => activeInputs.add("mode-csi1"));
+    modeEl.addEventListener("blur", () => activeInputs.delete("mode-csi1"));
+    modeEl.addEventListener("change", () => {
+      const m = modeEl.value;
+      postControl("csi1", { sensor_mode: m });
+      showToast(`CSI1: Switching sensor mode -> ${m}`);
+    });
+  }
   const tpEl = document.getElementById("testpat-csi1");
   if (tpEl) {
     tpEl.addEventListener("focus", () => activeInputs.add("testpat-csi1"));
@@ -197,17 +263,17 @@
       const key = btn.dataset.vpacPreset;
       const preset = VPAC_PRESETS[key];
       if (!preset) return;
-      // Both IMX219 (CSI0) and VD66GY (CSI1) run in 10-bit with black_level=64;
-      // VD66GY has on-sensor Duster DPC, so use lighter VPAC OTF DPC on CSI1.
-      const black_level = 64;
-      const dpc_strength =
-        camId === "csi1"
-          ? key === "balanced"
-            ? 15
-            : key === "lowlight"
-              ? 30
-              : 0
-          : preset.dpc_strength;
+      // Use 256 pedestal for 12-bit Bayer modes (e.g. IMX477 RG12), 64 for 10-bit modes;
+      // VD66GY has on-sensor Duster DPC (15/30), IMX477 has on-sensor DPC (30/50).
+      const black_level = camBitDepth[camId] === 12 ? 256 : 64;
+      let dpc_strength = preset.dpc_strength;
+      if (camId === "csi1") {
+        if (csi1Driver === "vd56g3") {
+          dpc_strength = key === "balanced" ? 15 : key === "lowlight" ? 30 : 0;
+        } else if (csi1Driver === "imx477") {
+          dpc_strength = key === "balanced" ? 30 : key === "lowlight" ? 50 : 0;
+        }
+      }
       postControl(camId, { ...preset, black_level, dpc_strength });
       showToast(`${camId.toUpperCase()}: Applied VPAC preset (${btn.textContent})`);
     });
@@ -285,6 +351,7 @@
     document.getElementById(`fps-${camId}`).textContent = cam.fps.toFixed(1);
     document.getElementById(`res-${camId}`).textContent = `${cam.width}×${cam.height}`;
     document.getElementById(`fmt-${camId}`).textContent = `${cam.pixel_format} ${cam.bit_depth}-bit`;
+    camBitDepth[camId] = cam.bit_depth || 10;
 
     if (cam.status === "error") {
       chip.textContent = `Error: ${cam.error || "stream failed"}`;
@@ -321,10 +388,14 @@
     }
     document.getElementById(`expread-${camId}`).textContent = `${cam.controls.exposure}`;
     const dgain = cam.controls.digital_gain || 256;
+    const againText =
+      cam.driver === "imx477"
+        ? formatImx477Gain(cam.controls.analogue_gain)
+        : `${cam.controls.analogue_gain}`;
     document.getElementById(`gainread-${camId}`).textContent =
       camId === "csi1" && dgain > 256
-        ? `${cam.controls.analogue_gain} / ${(dgain / 256).toFixed(2)}×`
-        : `${cam.controls.analogue_gain}`;
+        ? `${againText} · ${(dgain / 256).toFixed(2)}×`
+        : againText;
 
     const aeEl = document.getElementById(`ae-${camId}`);
     const awbEl = document.getElementById(`awb-${camId}`);
@@ -397,21 +468,104 @@
       setDisabled("aetarget-csi0", "wrap-aetarget-csi0", !cam.controls.ae);
       updateSliderValue("aetarget-csi0", "val-aetarget-csi0", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
     } else {
-      setDisabled("evbias-csi1", "wrap-evbias-csi1", !cam.controls.ae);
-      const ev = cam.controls.ev_bias_stops;
-      updateSliderValue("evbias-csi1", "val-evbias-csi1", cam.controls.ev_bias, `${ev >= 0 ? "+" : ""}${ev.toFixed(1)} EV`);
+      const isImx477 = cam.driver === "imx477";
+      if (cam.pixel_rate && cam.line_length && cam.height) {
+        csi1Timing = {
+          pixelRate: cam.pixel_rate,
+          lineLength: cam.line_length,
+          height: cam.height,
+        };
+      }
+      if (csi1Driver !== cam.driver) {
+        csi1Driver = cam.driver || "vd56g3";
+        const imgEl = document.getElementById("img-csi1");
+        if (imgEl) imgEl.alt = `CSI1 ${cam.sensor || "Camera 1"} live camera feed`;
+        const tpSel = document.getElementById("testpat-csi1");
+        if (tpSel) {
+          tpSel.innerHTML = isImx477
+            ? '<option value="0">Disabled (Live Sensor)</option><option value="1">Color Bars</option><option value="2">Solid Color</option><option value="3">Grey Color Bars</option><option value="4">PN9</option>'
+            : '<option value="0">Disabled (Live Sensor)</option><option value="1">Solid Color</option><option value="2">Vertical Color Bars</option><option value="3">Horizontal Gray Scale</option><option value="4">Vertical Gray Scale</option><option value="5">Diagonal Gray Scale</option><option value="6">Pseudo Random</option>';
+        }
+      }
+      const wrapMode = document.getElementById("wrap-mode-csi1");
+      if (wrapMode) wrapMode.style.display = isImx477 ? "" : "none";
+      if (isImx477 && cam.sensor_mode) {
+        const modeSel = document.getElementById("mode-csi1");
+        const modeOut = document.getElementById("val-mode-csi1");
+        if (modeSel && Array.isArray(cam.available_modes) && cam.available_modes.length) {
+          const curKeys = Array.from(modeSel.options).map((o) => o.value).join(",");
+          const newKeys = cam.available_modes.map((m) => m.id).join(",");
+          if (curKeys !== newKeys) {
+            modeSel.innerHTML = "";
+            for (const m of cam.available_modes) {
+              const opt = document.createElement("option");
+              opt.value = m.id;
+              opt.textContent = m.label;
+              modeSel.appendChild(opt);
+            }
+          }
+        }
+        if (modeSel && !activeInputs.has("mode-csi1")) modeSel.value = cam.sensor_mode;
+        if (modeOut) modeOut.textContent = `${cam.width}×${cam.height} (${cam.bit_depth || 10}b)`;
+      }
+      const titleEl = document.getElementById("title-csi1");
+      const subEl = document.getElementById("sub-csi1");
+      if (titleEl) titleEl.textContent = `CSI1 — ${cam.sensor || "Camera 1"}`;
+      if (subEl) {
+        subEl.textContent = isImx477
+          ? "Arducam B0242 4-lane MIPI CSI-2, rolling shutter"
+          : "STEVAL-66GYMAI1 on PCB4188D, global shutter";
+      }
+      const aeLabel = document.getElementById("aelabel-csi1");
+      if (aeLabel) aeLabel.textContent = isImx477 ? "Software auto exposure" : "Hardware auto exposure";
 
-      const lockEl = document.getElementById("aelock-csi1");
-      if (lockEl) lockEl.checked = !!cam.controls.ae_lock;
-      setDisabled("aelock-csi1", "wrap-aelock-csi1", !cam.controls.ae);
+      const wrapAeTgt = document.getElementById("wrap-aetarget-csi1");
+      const wrapFastFps = document.getElementById("wrap-fastfps-csi1");
+      const wrapEvBias = document.getElementById("wrap-evbias-csi1");
+      const wrapAeLock = document.getElementById("wrap-aelock-csi1");
+      if (wrapAeTgt) wrapAeTgt.style.display = isImx477 ? "" : "none";
+      if (wrapFastFps) wrapFastFps.style.display = isImx477 ? "" : "none";
+      if (wrapEvBias) wrapEvBias.style.display = isImx477 ? "none" : "";
+      if (wrapAeLock) wrapAeLock.style.display = isImx477 ? "none" : "";
+
+      if (isImx477) {
+        const ffEl = document.getElementById("fastfps-csi1");
+        if (ffEl) ffEl.checked = !!cam.controls.fast_fps;
+        setDisabled("aetarget-csi1", "wrap-aetarget-csi1", !cam.controls.ae);
+        updateSliderValue("aetarget-csi1", "val-aetarget-csi1", cam.controls.ae_target, cam.controls.ae_target.toFixed(2));
+      } else {
+        setDisabled("evbias-csi1", "wrap-evbias-csi1", !cam.controls.ae);
+        const ev = cam.controls.ev_bias_stops;
+        updateSliderValue("evbias-csi1", "val-evbias-csi1", cam.controls.ev_bias, `${ev >= 0 ? "+" : ""}${ev.toFixed(1)} EV`);
+
+        const lockEl = document.getElementById("aelock-csi1");
+        if (lockEl) lockEl.checked = !!cam.controls.ae_lock;
+        setDisabled("aelock-csi1", "wrap-aelock-csi1", !cam.controls.ae);
+      }
+
+      const expInp = document.getElementById("exp-csi1");
+      if (expInp && cam.controls.exposure_max) {
+        expInp.min = String(cam.controls.exposure_min || 4);
+        expInp.max = String(cam.controls.exposure_max);
+      }
+      const gainInp = document.getElementById("gain-csi1");
+      if (gainInp && cam.controls.analogue_gain_max) {
+        gainInp.max = String(cam.controls.analogue_gain_max);
+      }
+      const vbInp = document.getElementById("vblank-csi1");
+      if (vbInp && cam.controls.vblank_max) {
+        vbInp.min = String(cam.controls.vblank_min || 64);
+        vbInp.max = String(cam.controls.vblank_max);
+      }
 
       setDisabled("dgain-csi1", "wrap-dgain-csi1", cam.controls.ae);
       const dg = cam.controls.digital_gain || 256;
       updateSliderValue("dgain-csi1", "val-dgain-csi1", dg, `${(dg / 256).toFixed(2)}×`);
 
-      const vb = cam.controls.vblank || 808;
-      const nomFps = 160800000 / (1236 * (1360 + vb));
-      updateSliderValue("vblank-csi1", "val-vblank-csi1", vb, `${vb} (~${nomFps.toFixed(0)} fps)`);
+      setDisabled("vblank-csi1", "wrap-vblank-csi1", isImx477 && cam.controls.ae);
+      const vb = cam.controls.vblank != null ? cam.controls.vblank : (isImx477 ? 64 : 808);
+      const nomFps = csi1Timing.pixelRate / (csi1Timing.lineLength * (csi1Timing.height + vb));
+      updateSliderValue("vblank-csi1", "val-vblank-csi1", vb, `${vb} (~${nomFps.toFixed(1)} fps)`);
 
       const tp = cam.controls.test_pattern || 0;
       const tpSel = document.getElementById("testpat-csi1");
@@ -420,8 +574,23 @@
       if (tpOut) tpOut.textContent = tp === 0 ? "Live" : `Pat #${tp}`;
     }
 
+    const pauseEl = document.getElementById(`pause-${camId}`);
+    if (pauseEl) pauseEl.checked = !!cam.controls.paused;
+    const recBtn = document.getElementById(`rec-${camId}`);
+    if (recBtn) {
+      recBtn.style.display = cam.vxe_available ? "" : "none";
+      recState[camId] = !!cam.recording;
+      recBtn.textContent = cam.recording
+        ? `Stop H.264 (${cam.rec_frames || 0}f)`
+        : "Rec H.264";
+    }
     updateSliderValue(`exp-${camId}`, `val-exp-${camId}`, cam.controls.exposure, `${cam.controls.exposure}`);
-    updateSliderValue(`gain-${camId}`, `val-gain-${camId}`, cam.controls.analogue_gain, `${cam.controls.analogue_gain}`);
+    updateSliderValue(
+      `gain-${camId}`,
+      `val-gain-${camId}`,
+      cam.controls.analogue_gain,
+      cam.driver === "imx477" ? formatImx477Gain(cam.controls.analogue_gain) : `${cam.controls.analogue_gain}`
+    );
     updateSliderValue(`gamma-${camId}`, `val-gamma-${camId}`, cam.controls.gamma, cam.controls.gamma.toFixed(2));
     updateSliderValue(`rgain-${camId}`, `val-rgain-${camId}`, cam.controls.r_gain, cam.controls.r_gain.toFixed(2));
     updateSliderValue(`bgain-${camId}`, `val-bgain-${camId}`, cam.controls.b_gain, cam.controls.b_gain.toFixed(2));

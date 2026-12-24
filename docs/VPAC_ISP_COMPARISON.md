@@ -10,19 +10,35 @@ This document compares two custom open-source hardware ISP implementations built
 
 - **Option 1 *(Recommended)* — Minimal Bare-Metal `mcu2_0` R5F Firmware + Linux V4L2 M2M Frontend (`firmware/vpac_viss_r5f/j7-main-r5f0_0-fw` + `drivers/vpac_viss_r5f/ti_vpac_viss_r5f.ko`)**
   - **Works on 100% stock unmodified `sysfw.itb`** (survives OS/U-Boot/sysfw upgrades untouched!).
-  - **~32 KB total bare-metal Cortex-R5F ELF** (`~16.9 KB` code+rodata with VISS0+H3A+MSC0, zero FreeRTOS, zero OpenVX/TIOVX — ~600× smaller than TI's ~20 MB Vision Apps firmware!).
+  - **~35 KB total bare-metal Cortex-R5F ELF** (`~19.7 KB` code+rodata with VISS0+H3A+MSC0, zero FreeRTOS, zero OpenVX/TIOVX — ~600× smaller than TI's ~20 MB Vision Apps firmware!).
   - Uses `MAIN_0_R5_0`'s factory-owned `VPAC_TC1` channels `204..208` (`UTC1 ch 0..4`) and a tiny non-cacheable shared-memory doorbell mailbox at `0xA2000000` (stock `5c00000.r5f` reserved memory, `0xA2000000–0xA23FFFFF`).
   - Exposes standard V4L2 M2M `/dev/videoN` devices for **both VISS0** (`RG10/BA10/GRBG → YUYV/UYVY/NV16`) and **MSC0** (`NV16/NV12/GREY` hardware polyphase scaler) with `MMAP` & zero-copy `DMABUF`.
 - **Option 2 *(Advanced)* — Pure Linux A72 V4L2 M2M Driver (`drivers/vpac_viss_linux/ti_vpac_viss.ko`)**
   - **Zero R5F firmware, zero remoteproc, zero RPMSG, zero OpenVX/TIOVX.**
-  - Drives `VPAC0/VISS0`, `VPAC_HTS`, and `VPAC0_DRU1` (`VPAC_TC1` External UTC ch `48..49`) directly from ARM Cortex-A72.
+  - Drives `VPAC0/VISS0` (`RG10/RG12/BA10/GRBG → YUYV/UYVY/NV16`), `H3A`, and **concurrent `VPAC0/MSC0`** (`NV16/NV12/GREY` hardware polyphase scaler) directly from ARM Cortex-A72 via `VPAC_HTS` (`PIPE0` ‖ `PIPE1`) and `VPAC0_DRU1` (`VPAC_TC1` External UTC ch `48..52`).
   - Requires a 16-channel `rm-cfg.bin` patch in **`sysfw.itb` on eMMC (`/dev/mmcblk0p1`)** (`tools/vpac_isp/patch_sysfw_rm.py`) because stock TI `sysfw.itb` assigns all 64 `VPAC_TC1` External UTC channels (`204..267`) to `MAIN_0_R5_0` (`host 35`) and `0` to Linux A72 (`host 12`).
 
 Both hardware options produce **100% bit-for-bit SHA256 identical** full-resolution `1640×1232` images (`39744fb91eda270e31c512109454f344c05ba2be2c4d1706b2bf31609a982576`), run the VISS0 silicon in **~3.18–3.20 ms (~310 FPS)** at **~3% A72 CPU**, and deliver full-resolution **6×6 FlexCFA demosaicing + RAWFE black-level/WB + calibrated 3×3 IMX219 D65 CCM + 513-entry hardware sRGB gamma LUT + hardware YUYV/NV16 packing**.
 
 **Recommendation:**
-- Use **Option 1 (Bare-Metal R5F `mcu2_0`)** for production/daily use on BeagleBone AI-64: identical silicon speed (`+0.17 ms` / `174 µs` RPC overhead), identical pixel output, zero `sysfw.itb` modification, survives firmware updates, includes MSC0 hardware scaling, and is only ~32 KB of auditable C/ASM (`~16.9 KB` `.text`).
-- Use **Option 2 (Pure Linux A72)** when you want zero coprocessor involvement or want to leave `mcu2_0` completely free for another real-time workload and don't mind maintaining a patched `sysfw.itb` on eMMC.
+- Use **Option 1 (Bare-Metal R5F `mcu2_0`)** for zero-bootloader-edit daily use on BeagleBone AI-64: identical silicon speed (`+0.15–0.17 ms` RPC overhead), identical pixel output, zero `sysfw.itb` modification, survives firmware updates, exposes concurrent VISS0+H3A+MSC0, and is only ~35 KB of auditable C/ASM (`~19.7 KB` `.text`).
+- Use **Option 2 (Pure Linux A72)** when you want zero coprocessor involvement (`5c00000.r5f` completely `offline` for other real-time workloads) — it now exposes full concurrent **VISS0 + H3A + MSC0** (`UTC1 ch 48..52`) and matches or slightly edges Option 1 across 4K/1080p YUV and VXE384MP2 H.264 pipelines.
+
+### Linux 7.3.5 Concurrent `VISS0 || MSC0` + VXE384MP2 H.264 Benchmarks (4-Lane IMX477 @ 1050 MHz)
+
+Measured on live BeagleBone AI-64 silicon (`linux-ti-staging 7.3.5`, zero-copy `DMABUF` via `ai64-capture`, `0` CSI or VPAC errors). Each figure is from a 1,000-frame run on the same drivers with the sensor slowed (`vertical_blanking`) to just below the pipeline's speed, so no frame is skipped or damaged (`seq_gaps=0`, `bad_frames=0`):
+
+| Pipeline (`ai64-capture` / `dual_cam_web`) | Option 1 (R5F `mcu2_0`) | Option 2 (Pure Linux A72, `5c00000.r5f` offline) | Silicon Times (`VISS0` / `MSC0`) |
+|---|---|---|---|
+| `4056×2288` 4K `NV16` (VISS0 direct) | `67.51 fps` | **`68.00 fps`** | `14.59 ms` / — |
+| `4056×2288 → 3840×2160` 4K `NV12` (VISS0 ‖ MSC0 w/ 2× UV) | `45.66 fps` | **`45.74 fps`** | `14.59 ms` / `21.69 ms` |
+| `4056×3040` 12.3 MP `NV16` (VISS0 direct) | `51.14 fps` | **`51.43 fps`** | `19.32 ms` / — |
+| `2028×1128` 1080p `NV16` (VISS0 direct) | `237.42 fps` | **`239.82 fps`** *(sensor maximum)* | `3.69 ms` / — |
+| `2028×1128 → 1920×1080` `NV12` (VISS0 ‖ MSC0) | `178.85 fps` | **`180.89 fps`** | `3.69 ms` / `5.44 ms` |
+| `2028×1128 → 1920×1080` **VXE384 H.264** (exact 1080p) | **`58.32 fps`** | `58.09 fps` | `3.69 ms` / `5.45 ms` |
+| `4056×2288 → 1920×1080` **VXE384 H.264** (4K-oversampled) | `44.59 fps` | **`44.71 fps`** (`43.45 fps` for 8,000 frames, 0 skipped) | `14.60 ms` / `21.63 ms` |
+| `4056×3040 → 2048×1536` **VXE384 H.264** (max 3.1 MP) | `33.54 fps` | **`33.61 fps`** | `19.33 ms` / `28.74 ms` |
+| Dual-cam live MJPEG (`csi0` 1640×1232 + `csi1` 4056×3040) | `30.0 + 24.0 fps` | **`30.0 + 24.0 fps`** (same when recording both to H.264 with no viewer; about `22 + 22 fps` when both are recorded and watched at once) | `3.48–19.3 ms` / `4.8–28.7 ms` |
 
 ---
 
@@ -39,7 +55,7 @@ Measured on live BeagleBone AI-64 silicon (`dual-cam-web.service` paused during 
 | **Full-Res `1640×1232` → `BGR8` (OpenCV)** | N/A (half-res only) | **119.65 ms** (`8.4 FPS`) | **26.30 ms** (`38.0 FPS`, **4.5× faster**) | **25.79 ms** (`38.8 FPS`, **4.6× faster**) |
 | **Image Pipeline Quality** | 2×2 bin (¼ pixels), no CCM | OpenCV bilinear, no CCM | **Full-res 6×6 FlexCFA + 3×3 D65 CCM + 513-pt sRGB LUT** | **Identical (same SHA256)** |
 | **Stock Unmodified `sysfw.itb`?** | Yes | Yes | **Yes** (verified live on stock `sysfw.itb`!) | **No** (requires `patch_sysfw_rm.py` on eMMC) |
-| **Coprocessor / Firmware Footprint** | None | None | **~32 KB ELF** (`~16.9 KB` `.text` w/ VISS0+H3A+MSC0, 0 RTOS) | **0 B** firmware (`ti_vpac_viss.ko` ~29 KB) |
+| **Coprocessor / Firmware Footprint** | None | None | **~35 KB ELF** (`~19.7 KB` `.text` w/ VISS0+H3A+MSC0, 0 RTOS) | **0 B** firmware (`ti_vpac_viss.ko` ~29 KB) |
 | **OpenVX / TIOVX / Vision Apps?** | None | None | **None** | **None** |
 | **Dual CSI Coexistence** | Yes | Yes | **Verified** (uses stock `0xA2000000–0xA23FFFFF` R5F carveout) | **Verified** |
 | **Long-Run Soak Stability** | — | — | **6,118,647+ live frames (0 err, 2780 µs avg dual-cam)** | 101 / 101 frames (0 err) |
@@ -66,8 +82,8 @@ Both drivers share `drivers/vpac_viss/vpac_viss_hw.{h,c}` verbatim:
 IMX219 CSI0 (/dev/video0, RG10 1640x1232)
    │  Zero-copy V4L2 DMABUF (VIDIOC_EXPBUF -> V4L2_MEMORY_DMABUF)
    ▼
-VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> SL2 48-line circular buffer)
-   │  HTS DMA0 -> HWA0 (32-line preload / 31-line postload, DEPTH=40 for full VISS pipe)
+VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> SL2 44-line circular buffer)
+   │  HTS DMA0 -> HWA0 (30-line preload, DEPTH=38 for full VISS pipe)
    ▼
 VISS0 Hardware Pipeline (~3.24 ms @ 1640x1232, 7 default stages; GLBCE +~15 us when enabled):
    1. RAWFE OTFDPC  (0x0F0A0158..0178, tunable hot/dead pixel removal 0..100)
@@ -79,7 +95,7 @@ VISS0 Hardware Pipeline (~3.24 ms @ 1640x1232, 7 default stages; GLBCE +~15 us w
    7. FCP FlexCC    (0x0F090000, 3x3 D65 CCM + dynamic 513-pt Gamma/Contrast LUT + BT.601 RGB2YUV w/ Saturation 0..200%)
    8. FCP EE (YES)  (0x0F0D0000, 12-bit MSB-aligned 5x5 halo-free edge sharpener 0..100)
    9. VISS LSE      (IN_CH_SYNC_MODE=1 Frame Mode, OUT_CH2 YUYV422 MSB-aligned)
-   │  HTS HWA0_PROD2 -> DMA242 (16-line circular SL2 buffer, DEPTH=8)
+   │  HTS HWA0_PROD2 -> DMA242 (10-line circular SL2 buffer, DEPTH=6)
    ▼
 VPAC0_DRU1 (VPAC_TC1 External UTC, Type-9 3D TR -> DDR YUYV 1640x1232)
 ```
@@ -88,7 +104,7 @@ Key J721E hardware quirks discovered and verified on live silicon:
 1. **External UTC (`VPAC_TC1`) PSI-L Activation:** `TISCI_MSG_RM_PSIL_PAIR` is *not* used for External UTC channels (returns `-EINVAL`). Instead, configure `DRU1_CHNRT_CFG(j) = BIT_ULL(19)` (`OWNER = PSI-L`), configure `TX_ECHAN` (`3RDP_PBRR`, `fetch_size=16`, `credit=3`, `burst=128B`), and write `BIT(31)` to `PSILCFG_REG_ENABLE (0x0002)` and `PSILCFG_REG_RT_ENABLE (0x0408)` on PSI-L thread `0x4840 + utc_ch` via `TISCI_MSG_RM_PSIL_WRITE (0x1283)`. Teardown uses `PSILCFG_REG_ENABLE = BIT(30)` (`TEARDOWN`) followed by polling `DRU1_CHRT_CTL(j)` bit 31 clear.
 2. **DRU1 TR Capabilities:** `VPAC0_DRU1` supports **TR Types 8, 9, 10, 11 only** (not Type 15). Type 9 3D TRs (`icnt0=line_bytes, icnt1=cbuf_lines, icnt2=H/cbuf_lines`, `ddim2=0`) provide circular SL2 line-buffer wrapping without power-of-2 address restrictions.
 3. **RAWFE Single-Exposure Path & Clip Defaults:** Single-exposure input on `IN_CH0` traverses `PWL3` (Very Short) when `WDRMRG1/2` are bypassed. All RAWFE `MASK`, `CLIP`, and `WB2_GAIN` registers reset to `0` and must be explicitly programmed.
-4. **LSE Frame Mode + 48-Line SL2 Ring Buffer:** Setting `LSE.CFG_LSE = BIT(5)` (`IN_CH_SYNC_MODE=1`) with a **48-line SL2 input circular buffer** (`HTS DMA0 threshold=32, postload=31, depth=40`) and **16-line output buffers** (`depth=8`, at `0x60000`/`0x70000`) gives full vertical latency headroom for `RAWFE + NSF4V + GLBCE + CFA + EE` plus an 8-line guard band, preventing both `LSE_IN0` underruns under DDR contention and `DMA0`/`HWA0` circular-buffer wrap races.
+4. **LSE Frame Mode + 44-Line SL2 Ring Buffer:** Setting `LSE.CFG_LSE = BIT(5)` (`IN_CH_SYNC_MODE=1`) with a **44-line SL2 input circular buffer** (`HTS DMA0 threshold=30, depth=38`) and **10-line output buffers** (`depth=6`, at `0x58000`/`0x62000`) gives full vertical latency headroom for `RAWFE + NSF4V + GLBCE + CFA + EE` plus a 6-line guard band, preventing both `LSE_IN0` underruns under DDR contention and `DMA0`/`HWA0` circular-buffer wrap races.
 5. **GLBCE Frame Sizing & Inter-Frame Filtering:** `VISS_GLBCE` has read-only `AUTOSIZE=0`, so `VISS_GLBCE_FRAME_WIDTH (0xB8)` and `VISS_GLBCE_FRAME_HEIGHT (0xBC)` must be written (reset = `0`), Iridix strength is at `VISS_GLBCE_STRENGTH_IR (0xC0)` (keeping `CONTROL1=6`), `PERCEPT_EN (0xC4) = 3` enables linear↔perceptual mapping, and `VISS_GLBCECONFIG.GLBCE_PCLKFREE` must be pulsed until `FILT_DONE` (`VISS_GLBCE_INT_STAT BIT(3)`) at startup and between M2M frames.
 6. **FCP EE 12-bit Shift Alignment:** `FCP_EE` operates internally on 12-bit MSB-aligned luma (`CLIP U12`), so `EE_CFG_1` must set `SHIFTLEFT_NUM=2 (<<4)` and `SHIFTRIGHT_NUM=2 (>>4)` for 8-bit `yuv8` streams and zero all 2048 words of `EELUT_RAM (0x2000..0x3FFC)` when driving halo-free `YES` sharpening.
 7. **Cortex-R5F ATCM Boot & MPU:** On ARMv7-R reset, `0xA0000000..0xBFFFFFFF` defaults to Execute-Never (XN). `firmware/vpac_viss_r5f/start.S` configures MPU regions in ATCM (`0x00000000`) before jumping to DDR (`0xA2200000`), mapping `0xA2000000` (1 MB SHM + UDMA rings) Normal Non-Cacheable and `0x0F000000`/`0x30000000` Strongly-Ordered.
@@ -101,7 +117,7 @@ Key J721E hardware quirks discovered and verified on live silicon:
 |---|---|---|
 | Shared VISS0 HW Engine | `drivers/vpac_viss/vpac_viss_hw.{h,c}` | OS-independent RAWFE/CFA/FCC/LSE/HTS/TR9 engine (used by both options) |
 | Shared R5F IPC Header | `drivers/vpac_viss/vpac_r5f_ipc.h` | Shared-memory doorbell struct at `0xA2000000` |
-| **Option 1** R5F Firmware | `firmware/vpac_viss_r5f/` | ~32 KB bare-metal Cortex-R5F ELF (`j7-main-r5f0_0-fw`, ~16.9 KB `.text`) |
+| **Option 1** R5F Firmware | `firmware/vpac_viss_r5f/` | ~35 KB bare-metal Cortex-R5F ELF (`j7-main-r5f0_0-fw`, ~19.7 KB `.text`) |
 | **Option 1** Linux Frontend | `drivers/vpac_viss_r5f/ti_vpac_viss_r5f.c` | Linux V4L2 M2M frontend talking to `mcu2_0` (`ti_vpac_viss_r5f.ko`) |
 | **Option 2** Linux Driver | `drivers/vpac_viss_linux/ti_vpac_viss.c` | Pure Linux A72 V4L2 M2M driver (`ti_vpac_viss.ko`) |
 | **Option 2** `sysfw.itb` Patcher | `tools/vpac_isp/patch_sysfw_rm.py` | Reassigns `VPAC_TC1` `echan 252..267` from `MAIN_0_R5_0` to Linux A72 |
@@ -169,7 +185,7 @@ All five follow-on VPAC0 hardware ISP upgrades are implemented and verified on l
    - `POST /api/calibrate_lsc/<cam_id>` captures a live raw Bayer frame, computes a per-phase (`R, Gr, Gb, B`) 64×64 Q8+1 gain mesh (`struct vpac_lsc_table`, 3088 bytes), uploads it via `VIDIOC_S_EXT_CTRLS`, and smoothly blends it by `lsc_strength` (`0–100%`).
    - Verified on CSI1 uniform ceiling: corner ratio `0.751 → 0.983`, R/G color-shading std `5.25 → 1.61` (`-69%`), B/G std `4.24 → 1.52` (`-64%`).
 3. **Hardware H3A (AE/AWB) 8×6 Statistics Engine (`VPAC_CID_H3A_STATS`, `0x00981906`):**
-   - `VISS_H3A` (`0x20400`, tapping post-LSC output) accumulates 48 paxels (`8×6`, 32×32 subsampling, 288-byte/row 32B-aligned stride) directly into `VPAC0_SL2 + 0x30000` with zero extra UDMA channels.
+   - `VISS_H3A` (`0x20400`, tapping post-LSC output) accumulates 48 paxels (`8×6`, 32×32 subsampling, 288-byte/row 32B-aligned stride) directly into `VPAC0_SL2 + 0x7E000` with zero extra UDMA channels.
    - Matches NumPy ground truth to `>99.3%` on both CSI0 and CSI1, driving 0%-A72-CPU AE/AWB with live **Average** and **Center-Weighted** metering toggles in the UI.
 4. **VPAC0 MSC0 Hardware 5-Tap 32-Phase Polyphase Scaler (`/dev/video3`, `ti-vpac-msc-r5f`):**
    - Added `V4L2_PIX_FMT_NV16` semi-planar 4:2:2 output to VISS0 (`OUT_CH2=Y8` + `OUT_CH3=UV8`, preserving full 5×5 `FCP_EE` sharpening and full vertical chroma for lossless PNG snapshots) and brought up `VPAC0 MSC0` (`0x0F1C0000`, `HTS PIPE1 / HWA4 / DMA32 / DMA304`, UTC1 ch `3..4`) inside the 16.6 KB bare-metal R5F firmware with 3 auto-selected bandwidth-matched 32-phase 5-tap filter tables (`1×..1.6×`, `1.6×..2.8×`, `2.8×..4×`).

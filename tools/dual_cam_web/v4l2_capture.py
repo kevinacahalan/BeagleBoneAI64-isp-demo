@@ -11,6 +11,7 @@ import os
 import re
 import select
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -51,6 +52,7 @@ def v4l2_fourcc(a: str, b: str, c: str, d: str) -> int:
 
 V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_MEMORY_MMAP = 1
+V4L2_BUF_FLAG_ERROR = 0x0040
 V4L2_FIELD_NONE = 1
 
 
@@ -204,12 +206,13 @@ VIDIOC_S_CTRL = _IOWR("V", 28, v4l2_control)
 VIDIOC_G_EXT_CTRLS = _IOWR("V", 71, v4l2_ext_controls)
 VIDIOC_S_EXT_CTRLS = _IOWR("V", 72, v4l2_ext_controls)
 
-# Standard V4L2 subdev control IDs used by imx219 and vd56g3/vd66gy
+# Standard V4L2 subdev control IDs used by imx219, imx477, and vd56g3/vd66gy
 V4L2_CID_EXPOSURE = 0x00980911
 V4L2_CID_EXPOSURE_AUTO = 0x009A0901
 V4L2_CID_AUTO_EXPOSURE_BIAS = 0x009A0913
 V4L2_CID_3A_LOCK = 0x009A091B
 V4L2_CID_VBLANK = 0x009E0901
+V4L2_CID_HBLANK = 0x009E0902
 V4L2_CID_ANALOGUE_GAIN = 0x009E0903
 V4L2_CID_TEST_PATTERN = 0x009F0903
 V4L2_CID_DIGITAL_GAIN = 0x009F0905
@@ -218,7 +221,7 @@ V4L2_CID_DIGITAL_GAIN = 0x009F0905
 @dataclass
 class MediaCameraInfo:
     cam_id: str          # "csi0" or "csi1"
-    driver: str          # "imx219" or "vd56g3"
+    driver: str          # "imx219", "imx477", or "vd56g3"
     display_name: str
     media_dev: str
     video_dev: str
@@ -229,7 +232,7 @@ class MediaCameraInfo:
 
 
 def discover_cameras() -> dict[str, MediaCameraInfo]:
-    """Scan /dev/media* and discover TI CSI2RX pipelines for IMX219 and VD66GY."""
+    """Scan /dev/media* and discover TI CSI2RX pipelines (IMX219, IMX477, VD66GY)."""
     found: dict[str, MediaCameraInfo] = {}
     for mdev in sorted(glob.glob("/dev/media*")):
         try:
@@ -264,7 +267,12 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
 
         sensor_entity = sensor_subdev = bridge_entity = csi2rx_entity = video_dev = None
         for name, node in entities:
-            if name.startswith("imx219 ") or name.startswith("vd56g3 ") or name.startswith("vd66gy "):
+            if (
+                name.startswith("imx219 ")
+                or name.startswith("imx477 ")
+                or name.startswith("vd56g3 ")
+                or name.startswith("vd66gy ")
+            ):
                 sensor_entity = name
                 sensor_subdev = node
             elif name.startswith("cdns_csi2rx"):
@@ -277,9 +285,16 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
         if not (sensor_entity and sensor_subdev and bridge_entity and video_dev):
             continue
 
+        port_id: Optional[str] = None
+        if "4500000.ticsi2rx" in out:
+            port_id = "csi0"
+        elif "4510000.ticsi2rx" in out:
+            port_id = "csi1"
+
         if sensor_entity.startswith("imx219"):
-            found["csi0"] = MediaCameraInfo(
-                cam_id="csi0",
+            cam_id = port_id or "csi0"
+            found[cam_id] = MediaCameraInfo(
+                cam_id=cam_id,
                 driver="imx219",
                 display_name="Sony IMX219 (RPi Cam v2)",
                 media_dev=mdev,
@@ -289,9 +304,23 @@ def discover_cameras() -> dict[str, MediaCameraInfo]:
                 bridge_entity=bridge_entity,
                 csi2rx_entity=csi2rx_entity,
             )
+        elif sensor_entity.startswith("imx477"):
+            cam_id = port_id or "csi1"
+            found[cam_id] = MediaCameraInfo(
+                cam_id=cam_id,
+                driver="imx477",
+                display_name="Sony IMX477 (4-Lane HQ)",
+                media_dev=mdev,
+                video_dev=video_dev,
+                sensor_entity=sensor_entity,
+                sensor_subdev=sensor_subdev,
+                bridge_entity=bridge_entity,
+                csi2rx_entity=csi2rx_entity,
+            )
         elif sensor_entity.startswith("vd56g3") or sensor_entity.startswith("vd66gy"):
-            found["csi1"] = MediaCameraInfo(
-                cam_id="csi1",
+            cam_id = port_id or "csi1"
+            found[cam_id] = MediaCameraInfo(
+                cam_id=cam_id,
                 driver="vd56g3",
                 display_name="ST VD66GY (Global Shutter)",
                 media_dev=mdev,
@@ -388,6 +417,7 @@ class V4L2MmapCapture:
         self.bytesperline: int = 0
         self.sizeimage: int = 0
         self._streaming = False
+        self.bad_frames = 0
 
     def open_and_start(self) -> None:
         self.fd = os.open(self.video_dev, os.O_RDWR | os.O_NONBLOCK)
@@ -451,17 +481,24 @@ class V4L2MmapCapture:
         """Dequeue a buffer without copying; caller MUST call release_frame(idx)."""
         if not self._streaming:
             return None
-        r, _, _ = select.select([self.fd], [], [], timeout_s)
-        if not r:
-            return None
+        deadline = time.monotonic() + timeout_s
+        while True:
+            r, _, _ = select.select([self.fd], [], [], max(0.0, deadline - time.monotonic()))
+            if not r:
+                return None
 
-        buf = v4l2_buffer()
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
-        buf.memory = V4L2_MEMORY_MMAP
-        try:
-            fcntl.ioctl(self.fd, VIDIOC_DQBUF, buf)
-        except BlockingIOError:
-            return None
+            buf = v4l2_buffer()
+            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+            buf.memory = V4L2_MEMORY_MMAP
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_DQBUF, buf)
+            except BlockingIOError:
+                return None
+            if not buf.flags & V4L2_BUF_FLAG_ERROR:
+                break
+            # CSI2RX flags the first frame after it ran out of buffers: it may be partial
+            self.bad_frames += 1
+            self.release_frame(int(buf.index))
 
         idx = int(buf.index)
         nbytes = int(buf.bytesused) or self.sizeimage

@@ -1,5 +1,5 @@
 SUMMARY = "BeagleBone AI-64 dual CSI camera device-tree overlays"
-DESCRIPTION = "Compiles the CSI0 (Sony IMX219) and CSI1 (ST VD66GY) device-tree overlays for BeagleBone AI-64."
+DESCRIPTION = "Compiles the CSI0 (Sony IMX219) and CSI1 (4-lane Sony IMX477 and ST VD66GY) device-tree overlays for BeagleBone AI-64."
 LICENSE = "GPL-2.0-only"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171dd6425610833a22dbe6"
 
@@ -13,6 +13,8 @@ SRC_URI = " \
     file://platform/beagle-linux/overlays/Makefile;subdir=src \
     file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi0-imx219.dtso;subdir=src \
     file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi1-vd66gy.dtso;subdir=src \
+    file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-csi1-imx477.dtso;subdir=src \
+    file://platform/beagle-linux/overlays/k3-j721e-beagleboneai64-vxe384.dtso;subdir=src \
 "
 
 S = "${UNPACKDIR}/src"
@@ -22,6 +24,8 @@ COMPATIBLE_MACHINE = "beaglebone-ai64"
 OVERLAYS = " \
     k3-j721e-beagleboneai64-csi0-imx219.dtbo \
     k3-j721e-beagleboneai64-csi1-vd66gy.dtbo \
+    k3-j721e-beagleboneai64-csi1-imx477.dtbo \
+    k3-j721e-beagleboneai64-vxe384.dtbo \
 "
 
 do_configure[noexec] = "1"

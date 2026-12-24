@@ -46,6 +46,7 @@
         <div class="stage-overlay-bar">
           <span class="stage-chip" id="chip-csi0">Starting stream…</span>
           <div class="stage-btns">
+            <button type="button" class="ghost-btn" id="rec-csi0" data-rec="csi0" style="display:none">Rec H.264</button>
             <button type="button" class="ghost-btn" data-snap="csi0">Save PNG</button>
             <button type="button" class="ghost-btn" data-fullscreen="stage-csi0">Fullscreen</button>
           </div>
@@ -84,6 +85,10 @@
             <label class="toggle">
               <input type="checkbox" id="flipv-csi0" />
               <span>Flip V</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="pause-csi0" />
+              <span>Pause</span>
             </label>
             <button type="button" class="reset-btn" data-reset="csi0">Reset</button>
           </div>
@@ -197,14 +202,14 @@
       </details>
     </section>
 
-    <!-- CSI1: ST VD66GY -->
+    <!-- CSI1: Sony IMX477 (4-lane) or ST VD66GY -->
     <section class="cam-pane cam-csi1" id="pane-csi1" data-cam="csi1">
       <div class="pane-head">
         <div class="pane-title-wrap">
           <span class="status-dot" id="dot-csi1" aria-hidden="true"></span>
           <div>
-            <h2 id="title-csi1">CSI1 — ST VD66GY</h2>
-            <p class="pane-sub" id="sub-csi1">STEVAL-66GYMAI1 on PCB4188D, global shutter</p>
+            <h2 id="title-csi1">CSI1 — Camera 1</h2>
+            <p class="pane-sub" id="sub-csi1">Detecting sensor…</p>
           </div>
         </div>
         <div class="telemetry-strip">
@@ -215,10 +220,11 @@
       </div>
 
       <div class="viewport-stage" id="stage-csi1">
-        <img id="img-csi1" src="/stream/csi1" alt="CSI1 ST VD66GY live camera feed" />
+        <img id="img-csi1" src="/stream/csi1" alt="CSI1 live camera feed" />
         <div class="stage-overlay-bar">
           <span class="stage-chip" id="chip-csi1">Starting stream…</span>
           <div class="stage-btns">
+            <button type="button" class="ghost-btn" id="rec-csi1" data-rec="csi1" style="display:none">Rec H.264</button>
             <button type="button" class="ghost-btn" data-snap="csi1">Save PNG</button>
             <button type="button" class="ghost-btn" data-fullscreen="stage-csi1">Fullscreen</button>
           </div>
@@ -244,7 +250,11 @@
             </label>
             <label class="toggle">
               <input type="checkbox" id="ae-csi1" checked />
-              <span>Hardware auto exposure</span>
+              <span id="aelabel-csi1">Auto exposure</span>
+            </label>
+            <label class="toggle" id="wrap-fastfps-csi1" style="display:none">
+              <input type="checkbox" id="fastfps-csi1" />
+              <span>High-FPS AE</span>
             </label>
             <label class="toggle" id="wrap-aelock-csi1">
               <input type="checkbox" id="aelock-csi1" />
@@ -262,10 +272,31 @@
               <input type="checkbox" id="flipv-csi1" />
               <span>Flip V</span>
             </label>
+            <label class="toggle">
+              <input type="checkbox" id="pause-csi1" />
+              <span>Pause</span>
+            </label>
             <button type="button" class="reset-btn" data-reset="csi1">Reset</button>
           </div>
 
           <div class="sliders-grid">
+            <label class="slider-ctrl select-ctrl" id="wrap-mode-csi1" style="display:none">
+              <span class="slider-head"><span>Sensor mode</span><output id="val-mode-csi1">4056×3040</output></span>
+              <select id="mode-csi1">
+                <option value="4056x3040">12.3 MP Full 10-bit (4056×3040 · 60 fps)</option>
+                <option value="4056x3040_12b">12.3 MP Full 12-bit (4056×3040 · 40 fps)</option>
+                <option value="4056x2288">4K2K 16:9 10-bit (4056×2288 · 80 fps)</option>
+                <option value="2028x1520">2×2 Binned 4:3 10-bit (2028×1520 · 180 fps)</option>
+                <option value="2028x1128">1080p 16:9 Binning 10-bit (2028×1128 · 240 fps)</option>
+                <option value="1348x750">720p 16:9 Binning 10-bit (1348×750 · 240+ fps)</option>
+              </select>
+            </label>
+
+            <label class="slider-ctrl" id="wrap-aetarget-csi1" style="display:none">
+              <span class="slider-head"><span>Target brightness</span><output id="val-aetarget-csi1">0.24</output></span>
+              <input type="range" id="aetarget-csi1" min="0.08" max="0.50" step="0.02" value="0.24" />
+            </label>
+
             <label class="slider-ctrl" id="wrap-evbias-csi1">
               <span class="slider-head"><span>Hardware AE bias (EV)</span><output id="val-evbias-csi1">0.0 EV</output></span>
               <input type="range" id="evbias-csi1" min="0" max="16" step="1" value="8" />
