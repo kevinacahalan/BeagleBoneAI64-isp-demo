@@ -114,6 +114,13 @@ MAX_REC_BYTES = max(16, int(os.environ.get("AI64_MAX_REC_MB", "256"))) * 1024 * 
 MIN_FREE_BYTES = max(64, int(os.environ.get("AI64_MIN_FREE_MB", "200"))) * 1024 * 1024
 
 
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 def _dir_free_bytes(path: Path) -> int:
     try:
         st = os.statvfs(str(path))
@@ -1623,7 +1630,7 @@ class CameraWorker:
             "rec_bytes": self.rec_bytes,
             "rec_fps": self.rec_fps,
             "rec_error": self.rec_error,
-            "rec_ready": (not self.recording) and self._rec_path.is_file() and self._rec_path.stat().st_size > 0,
+            "rec_ready": (not self.recording) and _file_size(self._rec_path) > 0,
             "frame_count": self.frame_count,
             "timeouts": self.timeout_count,
             "stats": {

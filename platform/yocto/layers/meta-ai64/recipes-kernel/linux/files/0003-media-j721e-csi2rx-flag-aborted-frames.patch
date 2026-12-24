@@ -1,0 +1,61 @@
+From: Kevin Cahalan <kevinacahalan@gmail.com>
+Subject: [PATCH] media: ti: j721e-csi2rx: return aborted DMA transfers as error buffers
+
+Under heavy memory load the UDMA sometimes ends a frame early and reports the
+transfer as aborted. The driver ignored that result and returned the buffer as
+good, so everything below the last row written was still the picture from the
+last time the buffer was used. Seen on J721E with a 4-lane IMX477 at 4056x3040
+while VPAC and a second camera were running.
+
+Use callback_result so that these buffers get V4L2_BUF_FLAG_ERROR.
+
+Signed-off-by: Kevin Cahalan <kevinacahalan@gmail.com>
+---
+diff --git a/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c b/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c
+--- a/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c
++++ b/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c
+@@ -728,11 +728,13 @@
+ 	return ret;
+ }
+ 
+-static void ti_csi2rx_dma_callback(void *param)
++static void ti_csi2rx_dma_callback(void *param,
++				   const struct dmaengine_result *result)
+ {
+ 	struct ti_csi2rx_buffer *buf = param;
+ 	struct ti_csi2rx_ctx *ctx = buf->ctx;
+ 	struct ti_csi2rx_dma *dma = &ctx->dma;
++	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
+ 	unsigned long flags;
+ 
+ 	/*
+@@ -746,13 +748,17 @@
+ 
+ 	WARN_ON(!list_is_first(&buf->list, &dma->submitted));
+ 
++	/* An aborted transfer leaves the previous frame in the rest of the buffer */
++	if (result->result != DMA_TRANS_NOERROR)
++		state = VB2_BUF_STATE_ERROR;
++
+ 	if (dma->state == TI_CSI2RX_DMA_DRAINING) {
+-		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
++		state = VB2_BUF_STATE_ERROR;
+ 		dma->state = TI_CSI2RX_DMA_ACTIVE;
+-	} else {
+-		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+ 	}
+ 
++	vb2_buffer_done(&buf->vb.vb2_buf, state);
++
+ 	list_del(&buf->list);
+ 
+ 	ti_csi2rx_dma_submit_pending(ctx);
+@@ -782,7 +788,7 @@
+ 	if (!desc)
+ 		return -EIO;
+ 
+-	desc->callback = ti_csi2rx_dma_callback;
++	desc->callback_result = ti_csi2rx_dma_callback;
+ 	desc->callback_param = buf;
+ 
+ 	cookie = dmaengine_submit(desc);
