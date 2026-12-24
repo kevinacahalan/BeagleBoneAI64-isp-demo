@@ -38,7 +38,7 @@ Measured on live BeagleBone AI-64 silicon (`linux-ti-staging 7.3.5`, zero-copy `
 | `2028×1128 → 1920×1080` **VXE384 H.264** (exact 1080p) | **`58.32 fps`** | `58.09 fps` | `3.69 ms` / `5.45 ms` |
 | `4056×2288 → 1920×1080` **VXE384 H.264** (4K-oversampled) | `44.59 fps` | **`44.71 fps`** (`43.45 fps` for 8,000 frames, 0 skipped) | `14.60 ms` / `21.63 ms` |
 | `4056×3040 → 2048×1536` **VXE384 H.264** (max 3.1 MP) | `33.54 fps` | **`33.61 fps`** | `19.33 ms` / `28.74 ms` |
-| Dual-cam live MJPEG (`csi0` 1640×1232 + `csi1` 4056×3040) | `30.0 + 24.0 fps` | **`30.0 + 24.0 fps`** (about `22 + 22 fps` live and recorded while both cameras record H.264 with viewers connected; `30.0 + 24.0 fps` recorded without viewers) | `3.48–19.3 ms` / `4.8–28.7 ms` |
+| Dual-cam live MJPEG (`csi0` 1640×1232 + `csi1` 4056×3040) | `30.0 + 24.0 fps` | **`30.0 + 24.0 fps`** (same when recording both to H.264 with no viewer; about `22 + 22 fps` when both are recorded and watched at once) | `3.48–19.3 ms` / `4.8–28.7 ms` |
 
 ---
 
