@@ -414,6 +414,9 @@ class CameraWorker:
         self._enc_slot_free = [threading.Event(), threading.Event()]
         self._enc_slot_free[0].set()
         self._enc_slot_free[1].set()
+        self._out_thread: Optional[threading.Thread] = None
+        self._out_queue: queue.Queue[Any] = queue.Queue(maxsize=1)
+        self._msc_slot_free: list[threading.Event] = []
         self._viewers: int = 0
         self._subdev: Optional[SubdevControls] = None
         self._cap: Optional[V4L2MmapCapture] = None
@@ -726,10 +729,18 @@ class CameraWorker:
                     self.hw_isp_enabled = False
                     self.msc_active = False
 
-        # Start concurrent Stage-2 MSC0 + JPEG/H.264 encoder thread when pipelined MSC0 is active
+        # Start concurrent Stage-2 MSC0 and Stage-3 H.264/JPEG threads when pipelined MSC0 is active
         self._enc_slot_free[0].set()
         self._enc_slot_free[1].set()
         if self._msc is not None and self._vpac is not None and len(self._vpac.cap_dmabuf_fds) >= 2:
+            self._out_queue = queue.Queue(maxsize=1)
+            self._msc_slot_free = [threading.Event() for _ in self._msc.cap_dmabuf_fds]
+            for slot_free in self._msc_slot_free:
+                slot_free.set()
+            self._out_thread = threading.Thread(
+                target=self._out_loop, name=f"out-{self.info.cam_id}", daemon=True
+            )
+            self._out_thread.start()
             self._enc_thread = threading.Thread(
                 target=self._enc_loop, name=f"enc-{self.info.cam_id}", daemon=True
             )
@@ -810,6 +821,10 @@ class CameraWorker:
                 pass
             self._enc_thread.join(timeout=3.0)
         self._enc_thread = None
+        if self._out_thread is not None:
+            # _enc_loop tells it to finish on the way out
+            self._out_thread.join(timeout=3.0)
+        self._out_thread = None
         self._stop_recording_unlocked()
         if self._msc is not None:
             self._msc.close()
@@ -822,62 +837,80 @@ class CameraWorker:
             self._cap = None
 
     def _enc_loop(self) -> None:
-        """Stage-2 concurrent worker: runs VPAC0 MSC0 + NEON JPEG + VXE384 H.264
-        in parallel while Stage-1 captures & runs VPAC0 VISS0 on the next frame!
+        """Stage-2 worker: runs VPAC0 MSC0 while Stage-1 captures & runs VPAC0 VISS0 on
+        the next frame and Stage-3 (_out_loop) encodes the previous one.
         """
         msc_slot = 0
+        try:
+            while not self._stop_event.is_set():
+                item = self._enc_queue.get()
+                if item is None:
+                    break
+
+                viss_slot, settings_copy, want_snap, stats, vpac_ms, t_viss_start = item
+                hw_bgr_full: Optional[np.ndarray] = None
+                vpac = self._vpac
+                msc = self._msc
+                try:
+                    if vpac is None or msc is None:
+                        continue
+
+                    self._msc_slot_free[msc_slot].wait()
+
+                    t_m0 = time.perf_counter()
+                    sc_mm = msc.scale_dmabuf(
+                        vpac.cap_dmabuf_fds[viss_slot], in_index=viss_slot, cap_index=msc_slot
+                    )
+                    msc_ms = (time.perf_counter() - t_m0) * 1000.0
+
+                    if want_snap:
+                        cap_mm = vpac._cap_mms[viss_slot]
+                        if self._viss_out_fourcc == "NV12":
+                            hw_bgr_full = self.isp._apply_flips(
+                                _nv12_to_bgr(cap_mm, self.width, self.height), settings_copy
+                            )
+                        else:
+                            hw_bgr_full = self.isp._apply_flips(
+                                _nv16_to_bgr(cap_mm, self.width, self.height), settings_copy
+                            )
+                        self._want_snapshot.clear()
+                except Exception as stage2_exc:
+                    sys.stderr.write(f"[{self.info.cam_id}] Stage-2 MSC error: {stage2_exc}\n")
+                    # Stage-3 owns the recording, so let it do the stopping
+                    self._out_queue.put(stage2_exc)
+                    continue
+                finally:
+                    # Release VISS0 ping-pong slot IMMEDIATELY as soon as MSC0 finishes reading it!
+                    self._enc_slot_free[viss_slot].set()
+
+                self._msc_slot_free[msc_slot].clear()
+                self._out_queue.put(
+                    (msc, sc_mm, msc_slot, settings_copy, hw_bgr_full, stats, vpac_ms, msc_ms, t_viss_start)
+                )
+                msc_slot = (msc_slot + 1) % len(self._msc_slot_free)
+        finally:
+            self._out_queue.put(None)
+
+    def _out_loop(self) -> None:
+        """Stage-3 worker: VXE384 H.264 + NEON JPEG of each scaled frame. Owns the recording."""
         last_idle_jpg = 0.0
-        while not self._stop_event.is_set():
-            item = self._enc_queue.get()
+        while True:
+            item = self._out_queue.get()
             if item is None:
                 break
-            if isinstance(item, tuple) and len(item) == 2 and item[0] == "ctrl":
+            if item == "ctrl":
                 self._handle_rec_request(self._msc)
                 continue
-
-            viss_slot, settings_copy, want_snap, stats, vpac_ms, t_viss_start = item
-            sc_mm = None
-            msc_ms = 0.0
-            hw_bgr_full: Optional[np.ndarray] = None
-            vpac = self._vpac
-            msc = self._msc
-            try:
-                if vpac is None or msc is None:
-                    continue
-
-                self._handle_rec_request(msc)
-
-                t_m0 = time.perf_counter()
-                sc_mm = msc.scale_dmabuf(
-                    vpac.cap_dmabuf_fds[viss_slot], in_index=viss_slot, cap_index=msc_slot
-                )
-                msc_ms = (time.perf_counter() - t_m0) * 1000.0
-
-                if want_snap:
-                    cap_mm = vpac._cap_mms[viss_slot]
-                    if self._viss_out_fourcc == "NV12":
-                        hw_bgr_full = self.isp._apply_flips(
-                            _nv12_to_bgr(cap_mm, self.width, self.height), settings_copy
-                        )
-                    else:
-                        hw_bgr_full = self.isp._apply_flips(
-                            _nv16_to_bgr(cap_mm, self.width, self.height), settings_copy
-                        )
-                    self._want_snapshot.clear()
-            except Exception as stage2_exc:
-                sys.stderr.write(f"[{self.info.cam_id}] Stage-2 MSC error: {stage2_exc}\n")
+            if isinstance(item, Exception):
                 self._stop_recording_unlocked()
                 with self._lock:
-                    self.rec_error = str(stage2_exc)
-                continue
-            finally:
-                # Release VISS0 ping-pong slot IMMEDIATELY as soon as MSC0 finishes reading it!
-                self._enc_slot_free[viss_slot].set()
-
-            if sc_mm is None or msc is None:
+                    self.rec_error = str(item)
                 continue
 
-            # Stage 2b: Hardware VXE384 H.264 encode (zero-copy DMABUF from MSC0)
+            msc, sc_mm, msc_slot, settings_copy, hw_bgr_full, stats, vpac_ms, msc_ms, t_viss_start = item
+            self._handle_rec_request(msc)
+
+            # Stage 3a: Hardware VXE384 H.264 encode (zero-copy DMABUF from MSC0)
             if self._vxe is not None and self._rec_file is not None and msc.cap_dmabuf_fds:
                 try:
                     h264_chunk = self._vxe.encode_dmabuf(
@@ -906,7 +939,7 @@ class CameraWorker:
                     with self._lock:
                         self.rec_error = str(enc_exc)
 
-            # Stage 2c: Encode preview JPEG ONLY when a browser viewer is connected (or every 0.5s idle)
+            # Stage 3b: Encode preview JPEG ONLY when a browser viewer is connected (or every 0.5s idle)
             try:
                 now_j = time.monotonic()
                 with self._lock:
@@ -920,9 +953,10 @@ class CameraWorker:
             except Exception as jpg_exc:
                 sys.stderr.write(f"[{self.info.cam_id}] JPEG encode error: {jpg_exc}\n")
                 jpg_bytes = None
+            finally:
+                self._msc_slot_free[msc_slot].set()
 
             proc_ms = (time.perf_counter() - t_viss_start) * 1000.0
-            msc_slot ^= 1
 
             with self._cond:
                 if jpg_bytes is not None:
@@ -1135,7 +1169,7 @@ class CameraWorker:
                             stats = cached_stats
 
                             if use_async_enc:
-                                # Hand completed VISS0 buffer to concurrent Stage-2 MSC0 + JPEG/H.264 thread
+                                # Hand completed VISS0 buffer to concurrent Stage-2 MSC0 thread
                                 want_snap = self._want_snapshot.is_set()
                                 self._enc_queue.put(
                                     (cur_slot, settings_copy, want_snap, stats, vpac_ms, t_proc0)
@@ -1286,10 +1320,12 @@ class CameraWorker:
         with self._lock:
             use_hw = self.hw_isp_enabled and self.hw_isp_available
         if use_hw:
-            self._want_snapshot.set()
             with self._cond:
-                seq = self.latest_seq
-                self._cond.wait_for(lambda: self.latest_seq > seq and not self._want_snapshot.is_set(), timeout=1.5)
+                old_bgr = self.latest_hw_bgr
+                self._want_snapshot.set()
+                self._cond.wait_for(
+                    lambda: self.latest_hw_bgr is not None and self.latest_hw_bgr is not old_bgr, timeout=1.5
+                )
         with self._lock:
             hw_bgr = self.latest_hw_bgr
             raw = self.latest_raw
@@ -1357,10 +1393,10 @@ class CameraWorker:
                 self._rec_want = {"action": "start", "bitrate": bitrate}
                 return {"ok": True, "camera": self.get_status_unlocked()}, int(HTTPStatus.OK)
             self._rec_want = {"action": "stop", "bitrate": bitrate}
-            enc_alive = self._enc_thread is not None and self._enc_thread.is_alive()
-        if enc_alive:
+            out_alive = self._out_thread is not None and self._out_thread.is_alive()
+        if out_alive:
             try:
-                self._enc_queue.put_nowait(("ctrl", None))
+                self._out_queue.put_nowait("ctrl")
             except queue.Full:
                 pass
         else:
