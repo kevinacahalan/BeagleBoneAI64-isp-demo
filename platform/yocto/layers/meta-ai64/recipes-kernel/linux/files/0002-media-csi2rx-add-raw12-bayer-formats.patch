@@ -9,6 +9,7 @@ tables in Linux 7.3 only enumerate 8-bit and 10-bit Bayer.
 Add SBGGR12, SGBRG12, SGRBG12, and SRGGB12 to both drivers so 12-bit sensor
 modes such as Sony IMX477 4056x3040 @ 40 fps RAW12 work end-to-end.
 
+Upstream-Status: Pending
 Signed-off-by: Kevin Cahalan <kevinacahalan@gmail.com>
 ---
  drivers/media/platform/cadence/cdns-csi2rx.c          |  4 ++++

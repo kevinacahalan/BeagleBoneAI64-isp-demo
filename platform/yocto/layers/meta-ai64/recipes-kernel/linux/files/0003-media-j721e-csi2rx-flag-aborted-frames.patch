@@ -9,6 +9,7 @@ while VPAC and a second camera were running.
 
 Use callback_result so that these buffers get V4L2_BUF_FLAG_ERROR.
 
+Upstream-Status: Pending
 Signed-off-by: Kevin Cahalan <kevinacahalan@gmail.com>
 ---
 diff --git a/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c b/drivers/media/platform/ti/j721e-csi2rx/j721e-csi2rx.c
